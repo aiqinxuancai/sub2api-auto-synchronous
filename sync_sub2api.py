@@ -530,6 +530,16 @@ class BillingRefresh:
         return bool(self.group_fields or self.account_fields)
 
 
+@dataclass
+class KeyReuseContext:
+    """Safe bounds for reassigning tool-owned upstream keys during a sync or selector run."""
+    reserved_group_ids: set[int] = field(default_factory=set)
+    reserved_key_ids: set[int] = field(default_factory=set)
+    reclaimable_surplus: dict[int, tuple[dict[str, Any] | None, dict[str, Any] | None, str]] = field(default_factory=dict)
+    report: dict[str, Any] | None = None
+    allow_surplus_deactivation: bool = False
+
+
 # Upstream group fields copied to the local group: capabilities, then billing.
 CAPABILITY_FIELDS = ("allow_image_generation", "allow_batch_image_generation", "allow_messages_dispatch", "allow_live")
 BILLING_FIELDS = ("long_context_pricing_enabled", "image_count_billing", "image_rate_independent",
@@ -652,9 +662,27 @@ def select_usable(groups: list[dict[str, Any]], rates: dict[str, Any],
         providers_by_id[group_id] = item
     ranks = rank_metadata(providers, now)
     ranked = ranked_items(providers, now, config.sync_platforms)
-    allowed_ids = {item["group_id"] for item in ranked
-                   if not config.sync_limits[item["platform"]]
-                   or ranks[item["group_id"]]["provider_rank"] <= config.sync_limits[item["platform"]]}
+    groups_by_id = {group["id"]: group for group in groups}
+    allowed_ids: set[int] = set()
+    platform_counts: dict[str, int] = {}
+    for item in ranked:
+        group_id, platform = item["group_id"], item["platform"]
+        group = groups_by_id.get(group_id)
+        declared = {m["model"] for m in (item.get("group_models") or [])
+                    if isinstance(m, dict) and isinstance(m.get("model"), str)}
+        expires = parse_time(item.get("probe_expires_at"))
+        usable = (group is not None and group.get("platform") == platform and group.get("status") == "active"
+                  and (not config.group_ids or group_id in config.group_ids)
+                  and item.get("detections_enabled") is not False and item.get("probe_state") == "enabled"
+                  and item.get("availability_unknown") is not True
+                  and expires is not None and expires > now
+                  and any(healthy_card(card, declared, item, now) for card in (item.get("model_cards") or [])))
+        if not usable:
+            continue
+        limit = config.sync_limits[platform]
+        if not limit or platform_counts.get(platform, 0) < limit:
+            allowed_ids.add(group_id)
+            platform_counts[platform] = platform_counts.get(platform, 0) + 1
     selected: list[SelectedGroup] = []
     excluded: dict[int, str] = {}
     seen: set[int] = set()
@@ -677,8 +705,6 @@ def select_usable(groups: list[dict[str, Any]], rates: dict[str, Any],
             reason = "not_visible_in_hall"
         elif item.get("platform") != group.get("platform"):
             reason = "platform_mismatch"
-        elif group_id not in allowed_ids:
-            reason = "outside_sync_top_n"
         elif item.get("detections_enabled") is False or item.get("probe_state") != "enabled":
             reason = "monitoring_disabled_or_unknown"
         elif item.get("availability_unknown") is True:
@@ -693,6 +719,9 @@ def select_usable(groups: list[dict[str, Any]], rates: dict[str, Any],
                     if isinstance(m, dict) and isinstance(m.get("model"), str)}
         if not any(healthy_card(card, declared, item, now) for card in item.get("model_cards", [])):
             excluded[group_id] = "no_healthy_models"
+            continue
+        if group_id not in allowed_ids:
+            excluded[group_id] = "outside_sync_top_n"
             continue
         # Health only gates the group. Every declared model is routed, because groups apply their
         # own model rules and a single failed probe must not cut users off from a model.
@@ -821,11 +850,14 @@ class Synchronizer:
             (config.upstream_api + "|" + config.upstream_email).encode()).hexdigest()[:12]
         self.target_id = hashlib.sha256(config.target_api.encode()).hexdigest()[:12]
         self.new_keys = 0
+        self.reused_keys = 0
+        self.surplus_deactivated = 0
         self.concurrency_fixed = 0
         self.pricing_updated = 0
         self.billing_refreshed = 0  # preserved routes whose rate or prices followed the upstream
         self.key_creation_blocked = False
         self.keys: list[dict[str, Any]] | None = None
+        self.reserved_sync_groups: set[int] = set()
 
     def marker(self, group_id: int) -> str:
         return f"[sub2api-sync:{self.source_id}:{group_id}]"
@@ -916,6 +948,28 @@ class Synchronizer:
                 raise SyncError(f"本地资源 {local_id} 的来源标记已被修改，本轮停止以免覆盖其他配置")
         return discovered
 
+    @staticmethod
+    def _route_is_active(group: dict[str, Any] | None, account: dict[str, Any] | None) -> bool:
+        if group is not None and group.get("status") == "active":
+            return True
+        return (account is not None and account.get("status") == "active"
+                and account.get("schedulable") is not False)
+
+    def _key_name(self, group_id: int) -> str:
+        return f"sub2api-sync-{self.target_id}-g{group_id}"
+
+    def _owned_key_ids(self) -> set[int]:
+        ids = {mapping["upstream_key_id"] for mapping in self.state.data.get("groups", {}).values()
+               if isinstance(mapping, dict) and type(mapping.get("upstream_key_id")) is int}
+        for state_key, mapping in self.state.data.items():
+            if state_key.split(":", 1)[0] in {"low_cost", "best_source"} and isinstance(mapping, dict):
+                ids.update(key_id for key_id in (mapping.get("keys") or {}).values() if type(key_id) is int)
+        return ids
+
+    def _key_is_owned(self, key: dict[str, Any], owned_ids: set[int]) -> bool:
+        name = key.get("name") or ""
+        return key.get("id") in owned_ids or name.startswith(f"sub2api-sync-{self.target_id}-g")
+
     def _key_is_usable(self, key: dict[str, Any], group_id: int) -> bool:
         expires = parse_time(key.get("expires_at"))
         return (key.get("group_id") == group_id and key.get("status") == "active"
@@ -923,21 +977,143 @@ class Synchronizer:
                 and (not key.get("quota") or key.get("quota_used", 0) < key["quota"])
                 and not key.get("ip_whitelist") and not key.get("ip_blacklist"))
 
-    def _get_key(self, group_id: int) -> dict[str, Any] | None:
+    def _key_can_be_reassigned(self, key: dict[str, Any]) -> bool:
+        """Inactive keys can be revived; expired, spent, or IP-bound keys cannot serve a route."""
+        expires = parse_time(key.get("expires_at"))
+        return (key.get("status") in {"active", "inactive"}
+                and (expires is None or expires > self.upstream.server_time)
+                and (not key.get("quota") or key.get("quota_used", 0) < key["quota"])
+                and not key.get("ip_whitelist") and not key.get("ip_blacklist"))
+
+    def _rebind_key(self, target_key: dict[str, Any], group_id: int, name: str) -> dict[str, Any]:
+        previous_key = target_key.get("key")
+        updated = self.upstream.request("PUT", f"/keys/{target_key['id']}",
+                                        {"name": name, "group_id": group_id, "status": "active"})
+        confirmed = self.upstream.request("GET", f"/keys/{target_key['id']}")
+        if not isinstance(confirmed, dict):
+            raise SyncError(f"上游分组 {group_id}: 更新 Key #{target_key['id']} 后无法读取密钥状态")
+        if confirmed.get("group_id") != group_id or confirmed.get("status") != "active":
+            raise SyncError(
+                f"上游分组 {group_id}: 上游未完成 Key #{target_key['id']} 的分组或状态更新"
+                f"（当前分组={confirmed.get('group_id')}，状态={confirmed.get('status')}）")
+        if isinstance(updated, dict):
+            target_key.update(updated)
+        target_key.update(confirmed)
+        if (not isinstance(target_key.get("key"), str) or not target_key["key"]
+                or "*" in target_key["key"] or "..." in target_key["key"]):
+            if (isinstance(previous_key, str) and previous_key
+                    and "*" not in previous_key and "..." not in previous_key):
+                target_key["key"] = previous_key
+        if (not isinstance(target_key.get("key"), str) or not target_key["key"]
+                or "*" in target_key["key"] or "..." in target_key["key"]):
+            raise SyncError(f"上游分组 {group_id}: 复用 Key 后无法取得完整 API Key")
+        return target_key
+
+    def build_key_reuse_context(self, local_groups: list[dict[str, Any]], local_accounts: list[dict[str, Any]],
+                                *, selected_ids: set[int] = frozenset(),
+                                managed_groups: dict[int, dict[str, Any]] | None = None,
+                                managed_accounts: dict[int, dict[str, Any]] | None = None,
+                                extra_reserved_group_ids: set[int] = frozenset(),
+                                extra_reserved_key_ids: set[int] = frozenset(),
+                                surplus_platforms: set[str] = frozenset(),
+                                excluded: dict[int, str] | None = None,
+                                report: dict[str, Any] | None = None,
+                                allow_surplus_deactivation: bool = False) -> KeyReuseContext:
+        if managed_groups is None:
+            managed_groups = self._discover(local_groups, "description", "local_group_id")
+        if managed_accounts is None:
+            managed_accounts = self._discover(local_accounts, "notes", "local_account_id") if local_accounts else {}
+        reserved_group_ids: set[int] = set(selected_ids) | set(extra_reserved_group_ids)
+        reserved_key_ids: set[int] = {key_id for key_id in extra_reserved_key_ids if type(key_id) is int}
+        # Reserve every active preferred route (including paused/removed rules still routing on target).
+        preferred_pattern = re.compile(
+            r"\[sub2api-(lowcost|bestsource):" + re.escape(self.source_id) + r":([a-z0-9_-]+)\]")
+        preferred_groups: dict[tuple[str, str], dict[str, Any]] = {}
+        preferred_accounts: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in local_groups:
+            match = preferred_pattern.search(row.get("description") or "")
+            if match:
+                preferred_groups[(match[1], match[2])] = row
+                if row.get("status") == "active":
+                    ref = re.search(r"上游分组 #(\d+)", row.get("description") or "")
+                    if ref:
+                        reserved_group_ids.add(int(ref[1]))
+        for row in local_accounts:
+            match = preferred_pattern.search(row.get("notes") or "")
+            if match:
+                preferred_accounts[(match[1], match[2])] = row
+        groups_by_local_id = {row["id"]: row for row in local_groups if "id" in row}
+        accounts_by_local_id = {row["id"]: row for row in local_accounts if "id" in row}
+        for state_key, mapping in self.state.data.items():
+            strategy, *rest = state_key.split(":", 1)
+            if strategy not in {"low_cost", "best_source"} or not isinstance(mapping, dict):
+                continue
+            tag = "lowcost" if strategy == "low_cost" else "bestsource"
+            platform = rest[0] if rest else "openai"
+            local_group = preferred_groups.get((tag, platform)) or groups_by_local_id.get(mapping.get("local_group_id"))
+            local_account = (preferred_accounts.get((tag, platform))
+                             or accounts_by_local_id.get(mapping.get("local_account_id")))
+            active = (self._route_is_active(local_group, local_account)
+                      if (local_group is not None or local_account is not None)
+                      else mapping.get("status") == "active")
+            uid = mapping.get("upstream_id")
+            if active and type(uid) is int:
+                reserved_group_ids.add(uid)
+                key_id = (mapping.get("keys") or {}).get(str(uid))
+                if type(key_id) is int:
+                    reserved_key_ids.add(key_id)
+        # Classify ordinary managed routes: active non-surplus routes are reserved; active surplus routes
+        # can only be reclaimed after deactivating their local group and account first.
+        reclaimable_surplus: dict[int, tuple[dict[str, Any] | None, dict[str, Any] | None, str]] = {}
+        for group_id in set(managed_groups) | set(managed_accounts):
+            if group_id in reserved_group_ids:
+                continue
+            group = managed_groups.get(group_id)
+            account = managed_accounts.get(group_id)
+            if not self._route_is_active(group, account):
+                continue
+            platform = (group or account or {}).get("platform")
+            if platform in surplus_platforms:
+                reclaimable_surplus[group_id] = (
+                    group, account, (excluded or {}).get(group_id, "no_longer_accessible"))
+            else:
+                reserved_group_ids.add(group_id)
+        for group_id in reserved_group_ids:
+            key_id = self.state.data.get("groups", {}).get(str(group_id), {}).get("upstream_key_id")
+            if type(key_id) is int:
+                reserved_key_ids.add(key_id)
+            for state_key, mapping in self.state.data.items():
+                if state_key.split(":", 1)[0] in {"low_cost", "best_source"} and isinstance(mapping, dict):
+                    pref_key_id = (mapping.get("keys") or {}).get(str(group_id))
+                    if type(pref_key_id) is int:
+                        reserved_key_ids.add(pref_key_id)
+        return KeyReuseContext(reserved_group_ids=reserved_group_ids, reserved_key_ids=reserved_key_ids,
+                               reclaimable_surplus=reclaimable_surplus, report=report,
+                               allow_surplus_deactivation=allow_surplus_deactivation)
+
+    def _get_key(self, group_id: int, *, reuse_context: KeyReuseContext | None = None) -> dict[str, Any] | None:
         if self.keys is None:
             self.keys = self.upstream.list_all("/keys")
-        name = f"sub2api-sync-{self.target_id}-g{group_id}"
+        name = self._key_name(group_id)
         mapped_id = self.state.data["groups"].get(str(group_id), {}).get("upstream_key_id")
         # Keys retained by preferred groups: `low_cost:openai`, `best_source:deepseek`, … (or a pre-rule `low_cost`).
         for state_key, stable in self.state.data.items():
             if state_key.split(":", 1)[0] in {"low_cost", "best_source"} and isinstance(stable, dict):
                 mapped_id = mapped_id or stable.get("keys", {}).get(str(group_id))
-        candidates = [key for key in self.keys if (key.get("id") == mapped_id or key.get("name") == name)
-                      and self._key_is_usable(key, group_id)]
+        matches = [key for key in self.keys if (key.get("id") == mapped_id or key.get("name") == name)
+                   and key.get("group_id") == group_id]
+        candidates = [key for key in matches if self._key_is_usable(key, group_id)]
         if candidates:
             key = min(candidates, key=lambda item: (item["id"] != mapped_id, item["id"]))
             if not key.get("key") or "*" in key["key"] or "..." in key["key"]:
-                key = self.upstream.request("GET", f"/keys/{key['id']}")
+                fetched = self.upstream.request("GET", f"/keys/{key['id']}")
+                if isinstance(fetched, dict):
+                    key.update(fetched)
+        elif (reusable_match := next((key for key in matches if self._key_can_be_reassigned(key)), None)):
+            key = self._rebind_key(reusable_match, group_id, name)
+            self.reused_keys += 1
+        elif (reuse_context is not None and (key := self._reuse_key(group_id, name, reuse_context)) is not None):
+            pass
         elif (self.config.auto_create_keys and not self.key_creation_blocked
               and self.new_keys < self.config.max_new_keys):
             key = self.upstream.request("POST", "/keys", {"name": name, "group_id": group_id})
@@ -945,9 +1121,162 @@ class Synchronizer:
             self.new_keys += 1
         else:
             return None
-        if not isinstance(key.get("key"), str) or not key["key"] or "*" in key["key"]:
+        if (not isinstance(key.get("key"), str) or not key["key"]
+                or "*" in key["key"] or "..." in key["key"]):
             raise SyncError(f"上游分组 {group_id}: 无法取得完整 API Key")
+        if reuse_context is not None:
+            reuse_context.reserved_group_ids.add(group_id)
+            if type(key.get("id")) is int:
+                reuse_context.reserved_key_ids.add(key["id"])
         return key
+
+    def _reuse_key(self, group_id: int, name: str, context: KeyReuseContext) -> dict[str, Any] | None:
+        """Rebind a tool-owned upstream key not used by any active or selected route.
+
+        Tier 1 (already-inactive / orphaned keys) is always consumed first so no live route
+        is disturbed before replacements are ready. Tier 2 (active surplus routes on capped
+        platforms) is only touched after deactivating those local routes first.
+        """
+        if self.keys is None:
+            return None
+        owned_ids = self._owned_key_ids()
+        key_to_groups: dict[int, set[int]] = {}
+        for old_id, mapping in self.state.data.get("groups", {}).items():
+            if isinstance(mapping, dict) and type(mapping.get("upstream_key_id")) is int:
+                key_to_groups.setdefault(mapping["upstream_key_id"], set()).add(int(old_id))
+        for item in self.keys:
+            item_id, item_gid = item.get("id"), item.get("group_id")
+            if type(item_id) is int and type(item_gid) is int and item.get("name") == self._key_name(item_gid):
+                key_to_groups.setdefault(item_id, set()).add(item_gid)
+        tier1_idle: list[dict[str, Any]] = []
+        tier2_surplus: list[tuple[dict[str, Any], list[int]]] = []
+        for item in self.keys:
+            item_id = item.get("id")
+            if (item_id in context.reserved_key_ids
+                    or not self._key_is_owned(item, owned_ids)
+                    or not self._key_can_be_reassigned(item)):
+                continue
+            linked = key_to_groups.get(item_id, set())
+            if linked & context.reserved_group_ids:
+                continue
+            surplus_links = sorted(linked & set(context.reclaimable_surplus))
+            if not surplus_links:
+                tier1_idle.append(item)
+            elif context.allow_surplus_deactivation:
+                tier2_surplus.append((item, surplus_links))
+        key: dict[str, Any] | None = None
+        if tier1_idle:
+            key = min(tier1_idle, key=lambda item: (item.get("status") != "inactive", item["id"]))
+        elif tier2_surplus and context.report is not None:
+            for candidate, surplus_links in sorted(
+                    tier2_surplus, key=lambda pair: (pair[0].get("status") != "inactive", pair[0]["id"])):
+                deactivated_all = True
+                for old_gid in surplus_links:
+                    old_group, old_account, old_reason = context.reclaimable_surplus[old_gid]
+                    if not self._deactivate_route(old_gid, old_group, old_account,
+                                                  reason=old_reason, report=context.report):
+                        deactivated_all = False
+                        break
+                if deactivated_all:
+                    for old_gid in surplus_links:
+                        context.reclaimable_surplus.pop(old_gid, None)
+                    key = candidate
+                    break
+        if key is None:
+            return None
+        previous_group_id = key.get("group_id")
+        key = self._rebind_key(key, group_id, name)
+        for old_id, mapping in self.state.data.get("groups", {}).items():
+            if old_id != str(group_id) and isinstance(mapping, dict) and mapping.get("upstream_key_id") == key["id"]:
+                mapping.pop("upstream_key_id", None)
+                mapping.pop("key_digest", None)
+        for state_key, mapping in self.state.data.items():
+            if state_key.split(":", 1)[0] in {"low_cost", "best_source"} and isinstance(mapping, dict):
+                mapping["keys"] = {source: key_id for source, key_id in (mapping.get("keys") or {}).items()
+                                   if key_id != key["id"]}
+        self.state.save()
+        context.reserved_group_ids.add(group_id)
+        context.reserved_key_ids.add(key["id"])
+        self.reused_keys += 1
+        LOG.info("复用闲置上游 Key #%s：分组 %s → %s", key["id"], previous_group_id, group_id)
+        return key
+
+    def _surplus_platforms(self, selected: list[SelectedGroup], excluded: dict[int, str],
+                           source_by_id: dict[int, dict[str, Any]], *,
+                           ready_ids: set[int] | None = None) -> set[str]:
+        if not any(self.config.sync_limits.values()) or self.config.group_ids:
+            return set()
+        selected_by_platform: dict[str, set[int]] = {}
+        for group in selected:
+            selected_by_platform.setdefault(group.source["platform"], set()).add(group.source["id"])
+        eligible: set[str] = set()
+        for platform, limit in self.config.sync_limits.items():
+            platform_selected = selected_by_platform.get(platform, set())
+            if not limit or not platform_selected:
+                continue
+            if ready_ids is not None and not platform_selected <= ready_ids:
+                continue
+            if len(platform_selected) < limit and any(
+                    reason in PROBE_REFRESH_REASONS and source_by_id.get(gid, {}).get("platform") == platform
+                    for gid, reason in excluded.items()):
+                continue
+            eligible.add(platform)
+        return eligible
+
+    def _deactivate_route(self, group_id: int, group: dict[str, Any] | None,
+                          account: dict[str, Any] | None, *, reason: str,
+                          report: dict[str, Any]) -> bool:
+        group_active = group is not None and group.get("status") == "active"
+        account_active = account is not None and (
+            account.get("status") == "active" or account.get("schedulable") is True)
+        if not group_active and not account_active:
+            return True
+        if self.config.dry_run:
+            report["actions"].append({"upstream_id": group_id, "action": "deactivate_surplus", "reason": reason})
+            return True
+        name = group.get("name") if group else (account.get("name") if account else None)
+        try:
+            if group_active:
+                self.target.request("PUT", f"/admin/groups/{group['id']}", {"status": "inactive"})
+                group["status"] = "inactive"
+            if account_active:
+                if account.get("status") != "inactive":
+                    self.target.request("PUT", f"/admin/accounts/{account['id']}", {"status": "inactive"})
+                if account.get("schedulable") is not False:
+                    self.target.request("POST", f"/admin/accounts/{account['id']}/schedulable",
+                                        {"schedulable": False})
+                account.update(status="inactive", schedulable=False)
+        except SyncError as error:
+            report["errors"].append({"upstream_id": group_id, "name": name,
+                                     "error": f"超出数量上限的旧分组停用失败：{error}"})
+            LOG.error("%s：超出数量上限的旧分组停用失败：%s", group_label(group_id, name), error)
+            return False
+        mapping = self.state.data["groups"].setdefault(str(group_id), {})
+        mapping.update(last_status="inactive", last_reason=reason)
+        self.state.save()
+        report["actions"].append({"upstream_id": group_id, "action": "deactivated_surplus", "reason": reason})
+        self.surplus_deactivated += 1
+        LOG.info("%s：超出平台同步上限，已停用本地分组与转发账号（%s）", group_label(group_id, name), reason)
+        return True
+
+    def _deactivate_surplus_groups(self, selected: list[SelectedGroup], ready_ids: set[int],
+                                   excluded: dict[int, str], source_by_id: dict[int, dict[str, Any]],
+                                   managed_groups: dict[int, dict[str, Any]],
+                                   managed_accounts: dict[int, dict[str, Any]], report: dict[str, Any]) -> None:
+        """Retire old managed routes on capped platforms once all selected replacements are ready."""
+        platforms = self._surplus_platforms(selected, excluded, source_by_id, ready_ids=ready_ids)
+        if not platforms:
+            return
+        selected_ids = {group.source["id"] for group in selected}
+        for group_id in sorted(set(managed_groups) | set(managed_accounts)):
+            if group_id in selected_ids:
+                continue
+            group, account = managed_groups.get(group_id), managed_accounts.get(group_id)
+            platform = (group or account or {}).get("platform")
+            if platform not in platforms:
+                continue
+            reason = excluded.get(group_id, "no_longer_accessible")
+            self._deactivate_route(group_id, group, account, reason=reason, report=report)
 
     def _enforce_concurrency(self, accounts: list[dict[str, Any]], report: dict[str, Any]) -> None:
         """Final pass: every account this tool owns, disabled ones included, uses the configured concurrency."""
@@ -1196,6 +1525,12 @@ class Synchronizer:
                 if group_id in managed_accounts:
                     mapping["local_account_id"] = managed_accounts[group_id]["id"]
         selected_ids = {group.source["id"] for group in selected}
+        reclaimable_platforms = self._surplus_platforms(selected, excluded, source_by_id)
+        reuse_context = self.build_key_reuse_context(
+            local_groups, local_accounts, selected_ids=selected_ids,
+            managed_groups=managed_groups, managed_accounts=managed_accounts,
+            surplus_platforms=reclaimable_platforms, excluded=excluded, report=report,
+            allow_surplus_deactivation=not self.config.dry_run)
         preserved: list[int] = []  # routes kept as they are; their billing is refreshed after the updates
         # Selection limits this round's updates, never the lifetime of an existing route.
         for group_id in sorted(set(managed_groups) | set(managed_accounts)):
@@ -1214,6 +1549,7 @@ class Synchronizer:
             # Discovery and exclusion only change local metadata; persist the batch once.
             self.state.save()
         sorted_groups = {}
+        ready_ids: set[int] = set()
         halted = False
         for index, selected_group in enumerate(selected):
             group_id = selected_group.source["id"]
@@ -1230,10 +1566,11 @@ class Synchronizer:
                       "group_fields": sorted(group_patch), "model_count": len(selected_group.models)}
             report["actions"].append(action)
             if self.config.dry_run:
+                ready_ids.add(group_id)
                 continue
             progress(f"同步分组 {group_label(group_id, selected_group.source.get('name'))}", index + 1, len(selected))
             try:
-                key = self._get_key(group_id) if self.config.sync_accounts else None
+                key = self._get_key(group_id, reuse_context=reuse_context) if self.config.sync_accounts else None
                 if self.config.sync_accounts and key is None:
                     action["result"] = "pending_upstream_key"
                     report["pending"] += 1
@@ -1279,6 +1616,7 @@ class Synchronizer:
                                 "source_rate": selected_group.source_rate,
                                 "model_pricing_synced": bool(payload.get("model_pricing"))})
                 sorted_groups[group["id"]] = group
+                ready_ids.add(group_id)
                 self.state.save()
                 group_result = action["group_result"]
                 account_result = action.get("account_result", "disabled")
@@ -1314,6 +1652,8 @@ class Synchronizer:
             LOG.warning("本轮同步已中止，保留分组的计费刷新留待下一轮")
         else:
             self._refresh_preserved(preserved, managed_groups, managed_accounts, groups, rates, providers, report)
+            self._deactivate_surplus_groups(selected, ready_ids, excluded, source_by_id,
+                                            managed_groups, managed_accounts, report)
         if not self.config.dry_run:
             updates = []
             for rank, selected_group in enumerate(selected, 1):
@@ -1339,6 +1679,8 @@ class Synchronizer:
             except SyncError as error:
                 report["errors"].append({"error": f"同步后的账号检查失败：{error}"})
         report["new_upstream_keys"] = self.new_keys
+        report["reused_upstream_keys"] = self.reused_keys
+        report["deactivated_surplus"] = self.surplus_deactivated
         report["concurrency_fixed"] = self.concurrency_fixed
         report["pricing_updated"] = self.pricing_updated
         report["billing_refreshed"] = self.billing_refreshed

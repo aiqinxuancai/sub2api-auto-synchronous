@@ -99,10 +99,19 @@ class SelectionIntegrationTests(unittest.TestCase):
         report = self.cycle()
         self.assertEqual([row["upstream_id"] for row in report["groups"]], [8])
         self.assertEqual(len(self.fake.keys), 3)
-        self.assertEqual((self.fake.local_groups, self.fake.accounts, self.fake.keys), routes)
-        self.assertEqual(self.fake.mutations(), [])
+        self.assertEqual(len(self.fake.local_groups), len(routes[0]))
+        self.assertEqual(len(self.fake.accounts), len(routes[1]))
+        self.assertEqual(len(self.fake.keys), len(routes[2]))
+        selected = next(row for row in self.fake.local_groups if ":8]" in row.get("description", ""))
+        self.assertEqual(selected["status"], "active")
         for source_id in (7, 9):
-            self.assertEqual(State(self.config).data["groups"][str(source_id)]["last_status"], "active")
+            group = next(row for row in self.fake.local_groups
+                         if f":{source_id}]" in row.get("description", ""))
+            self.assertEqual(group["status"], "inactive")
+        self.assertTrue(any(body.get("status") == "inactive" for _, _, body in self.fake.mutations()
+                            if isinstance(body, dict)))
+        for source_id in (7, 9):
+            self.assertEqual(State(self.config).data["groups"][str(source_id)]["last_status"], "inactive")
         self.config.sync_limits = {"openai": 0}
         self.cycle()
         for source_id in (7, 8, 9):
@@ -137,13 +146,16 @@ class SelectionIntegrationTests(unittest.TestCase):
         self.assertEqual({row["upstream_id"] for row in report["groups"]}, {7, 8, 9})
         self.assertEqual(report["sync_limits"], {"openai": 0, "gemini": 1})
 
-    def test_cap_before_access_and_expiry_checks_does_not_backfill(self):
+    def test_unhealthy_top_rank_does_not_consume_slot_and_next_healthy_backfills(self):
         self.all_healthy()
         self.config.sync_limits = {"openai": 1}
         self.fake.provider_overrides[8]["probe_expires_at"] = iso_after(-30)
         report = self.cycle()
-        self.assertEqual(report["usable_groups"], 0)
-        self.assertEqual(report["excluded_reasons"], {"outside_sync_top_n": 2, "probe_expired": 1})
+        self.assertEqual(report["usable_groups"], 1)
+        selected_ids = [row["upstream_id"] for row in report["groups"]]
+        self.assertEqual(len(selected_ids), 1)
+        self.assertNotIn(8, selected_ids)
+        self.assertEqual(report["excluded_reasons"], {"outside_sync_top_n": 1, "probe_expired": 1})
 
     def test_hidden_groups_are_excluded_even_with_healthy_models(self):
         self.fake.provider_overrides[7] = {"visible_in_hall": False}

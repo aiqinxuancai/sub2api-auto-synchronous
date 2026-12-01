@@ -235,9 +235,7 @@ class SyncIntegrationTests(unittest.TestCase):
             report_file=Path(self.temp.name) / "report.json")
 
     def tearDown(self):
-        forbidden = [(method, path) for method, path, body in self.fake.mutations()
-                     if method == "DELETE" or (isinstance(body, dict) and
-                         (body.get("status") == "inactive" or body.get("schedulable") is False))]
+        forbidden = [(method, path) for method, path, _ in self.fake.mutations() if method == "DELETE"]
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
@@ -809,6 +807,8 @@ class SyncIntegrationTests(unittest.TestCase):
         report = self.cycle()
         kept, = [row["upstream_id"] for row in report["groups"]]
         self.assertEqual(report["billing_refreshed"], 2)
+        for upstream_id in (8, 9):
+            self.assertEqual(self.synced_group(upstream_id)["status"], "inactive")
         for upstream_id in (7, 8, 9):
             self.assertEqual(self.synced_group(upstream_id)["rate_multiplier"], .5)
             self.assertEqual(State(self.config).data["groups"][str(upstream_id)]["last_reason"],
@@ -822,7 +822,11 @@ class SyncIntegrationTests(unittest.TestCase):
             group, account = self.synced_group(upstream_id), self.synced_account(upstream_id)
             self.assertEqual((group["rate_multiplier"], account["rate_multiplier"]), (.75, .75))
             if upstream_id != kept:
-                self.assertEqual(self.routes(group, account), before[upstream_id])
+                old_routes = before[upstream_id]
+                current_routes = self.routes(group, account)
+                self.assertEqual((current_routes[0], current_routes[2]), (old_routes[0], old_routes[2]))
+                self.assertEqual((group["status"], account["status"], account["schedulable"]),
+                                 ("inactive", "inactive", False))
         # An explicit ID list is an operational scope: groups outside it are not touched at all.
         self.config.sync_limits = {"openai": 0}
         self.config.group_ids = {kept}
@@ -1110,6 +1114,155 @@ class SyncIntegrationTests(unittest.TestCase):
         self.assertEqual(len(attempts), 1)
         self.assertEqual(State(self.config).data["groups"]["7"]["last_reason"], "pending_upstream_key")
         self.assertFalse(APIError(403, "PUT", "/admin/groups/1", "API_KEY_COUNT_EXCEEDED").key_creation_limited)
+
+    def test_reuses_unselected_owned_key_and_deactivates_surplus_routes_at_platform_limit(self):
+        self.cycle()
+        old_group, old_account, old_key = self.fake.local_groups[-1], self.fake.accounts[-1], self.fake.keys[-1]
+        old_key["status"] = "inactive"  # old local routes may have already retired their upstream Key
+        self.config.sync_limits = {"openai": 1}
+        self.fake.healthy_group_ids = {8}
+        self.fake.key_count_limit = True
+        self.fake.requests.clear()
+
+        report = self.cycle()
+
+        target_id = Synchronizer(self.config, State(self.config)).target_id
+        self.assertEqual((report["pending"], report["reused_upstream_keys"], report["deactivated_surplus"]), (0, 1, 1))
+        self.assertEqual(len(self.fake.keys), 1)
+        self.assertEqual((old_key["group_id"], old_key["name"]),
+                         (8, f"sub2api-sync-{target_id}-g8"))
+        self.assertEqual(old_key["status"], "active")
+        new_account = self.synced_account(8)
+        self.assertEqual(new_account["credentials"]["api_key"], old_account["credentials"]["api_key"])
+        self.assertEqual((self.synced_group(8)["status"], old_group["status"]), ("active", "inactive"))
+        self.assertEqual((old_account["status"], old_account["schedulable"]), ("inactive", False))
+        # Old local group and account must be deactivated BEFORE its upstream key is rebound to another group.
+        group_disable_idx = next(i for i, (m, p, b) in enumerate(self.fake.requests)
+                                 if m == "PUT" and p == f"/down/api/v1/admin/groups/{old_group['id']}"
+                                 and b == {"status": "inactive"})
+        account_disable_idx = next(i for i, (m, p, b) in enumerate(self.fake.requests)
+                                   if m == "PUT" and p == f"/down/api/v1/admin/accounts/{old_account['id']}"
+                                   and b == {"status": "inactive"})
+        key_rebind_idx = next(i for i, (m, p, _) in enumerate(self.fake.requests)
+                              if m == "PUT" and p == f"/up/api/v1/keys/{old_key['id']}")
+        self.assertLess(group_disable_idx, key_rebind_idx)
+        self.assertLess(account_disable_idx, key_rebind_idx)
+        self.assertEqual(State(self.config).data["groups"]["7"]["last_reason"], "no_healthy_models")
+        self.assertFalse(any(method == "POST" and path.endswith("/keys")
+                             for method, path, _ in self.fake.requests))
+
+    def test_does_not_hijack_unmanaged_or_other_target_keys(self):
+        self.cycle()
+        self.fake.keys[0]["status"] = "revoked"
+        self.fake.keys.insert(0, {"id": 1, "name": "unused-spare", "group_id": 99,
+                                  "status": "active", "key": "sk-unused-spare", "quota": 0,
+                                  "quota_used": 0})
+        self.fake.keys.insert(1, {"id": 2, "name": "sub2api-sync-othertarget0-g99", "group_id": 99,
+                                  "status": "active", "key": "sk-other-target", "quota": 0,
+                                  "quota_used": 0})
+        self.config.sync_limits = {"openai": 1}
+        self.fake.healthy_group_ids = {8}
+        self.fake.key_count_limit = True
+        self.fake.requests.clear()
+
+        report = self.cycle()
+
+        self.assertEqual((report["pending"], report["reused_upstream_keys"]), (1, 0))
+        self.assertEqual((self.fake.keys[0]["name"], self.fake.keys[0]["group_id"]), ("unused-spare", 99))
+        self.assertEqual((self.fake.keys[1]["name"], self.fake.keys[1]["group_id"]), ("sub2api-sync-othertarget0-g99", 99))
+        self.assertEqual(self.synced_group(7)["status"], "active")  # replacement pending: keep old route
+
+    def test_prefers_inactive_owned_key_before_deactivating_active_surplus(self):
+        self.cycle()
+        target_id = Synchronizer(self.config, State(self.config)).target_id
+        self.fake.keys.append({"id": 99, "name": f"sub2api-sync-{target_id}-g99", "group_id": 99,
+                               "status": "inactive", "key": "sk-owned-idle", "quota": 0,
+                               "quota_used": 0})
+        self.config.sync_limits = {"openai": 1}
+        self.fake.healthy_group_ids = {8}
+        self.fake.key_count_limit = True
+        self.fake.requests.clear()
+
+        report = self.cycle()
+
+        self.assertEqual((report["pending"], report["reused_upstream_keys"], report["deactivated_surplus"]), (0, 1, 1))
+        idle_key = next(k for k in self.fake.keys if k["id"] == 99)
+        self.assertEqual((idle_key["name"], idle_key["group_id"], idle_key["status"]),
+                         (f"sub2api-sync-{target_id}-g8", 8, "active"))
+        self.assertEqual(self.synced_account(8)["credentials"]["api_key"], "sk-owned-idle")
+        # Active group 7 was only deactivated AFTER group 8 succeeded with the idle key.
+        old_group = self.synced_group(7)
+        key_rebind_idx = next(i for i, (m, p, _) in enumerate(self.fake.requests)
+                              if m == "PUT" and p == "/up/api/v1/keys/99")
+        group_disable_idx = next(i for i, (m, p, b) in enumerate(self.fake.requests)
+                                 if m == "PUT" and p == f"/down/api/v1/admin/groups/{old_group['id']}"
+                                 and b == {"status": "inactive"})
+        self.assertLess(key_rebind_idx, group_disable_idx)
+        self.assertEqual(self.synced_group(7)["status"], "inactive")
+
+    def test_key_rebind_verifies_server_response_and_rejects_unapplied_group_change(self):
+        self.cycle()
+        target_id = Synchronizer(self.config, State(self.config)).target_id
+        self.fake.keys.append({"id": 99, "name": f"sub2api-sync-{target_id}-g99", "group_id": 99,
+                               "status": "inactive", "key": "sk-owned-idle", "quota": 0,
+                               "quota_used": 0})
+        self.config.sync_limits = {"openai": 1}
+        self.fake.healthy_group_ids = {8}
+        self.fake.key_count_limit = True
+        original_handle = self.fake.handle
+
+        def ignore_key_group_update(method, raw_path, headers, body):
+            if method == "PUT" and raw_path == "/up/api/v1/keys/99":
+                body = {k: v for k, v in body.items() if k != "group_id"}
+            return original_handle(method, raw_path, headers, body)
+
+        with patch.object(self.fake, "handle", side_effect=ignore_key_group_update):
+            report = self.cycle()
+
+        self.assertTrue(report["errors"])
+        self.assertIn("未完成 Key #99", report["errors"][0]["error"])
+        self.assertEqual(self.synced_group(7)["status"], "active")  # replacement failed: keep old route
+        self.assertFalse(any(":8]" in (g.get("description") or "") for g in self.fake.local_groups))
+
+    def test_surplus_deactivation_runs_below_limit_unless_probe_refresh_pending(self):
+        self.fake.healthy_group_ids = {7, 8, 9}
+        self.cycle()
+        self.config.sync_limits = {"openai": 2}
+        # Only 1 channel is healthy while another is waiting on probe refresh -> keep surplus routes.
+        self.fake.healthy_group_ids = {7}
+        self.fake.provider_overrides[8] = {"probe_expires_at": iso_after(-30)}
+        report = self.cycle()
+        self.assertEqual(report["deactivated_surplus"], 0)
+        self.assertEqual(self.synced_group(8)["status"], "active")
+        self.assertEqual(self.synced_group(9)["status"], "active")
+        # Once no probe refresh is pending (only genuinely unhealthy channels remain), surplus retires cleanly.
+        self.fake.provider_overrides.clear()
+        report = self.cycle()
+        self.assertEqual(report["deactivated_surplus"], 2)
+        self.assertEqual(self.synced_group(7)["status"], "active")
+        self.assertEqual(self.synced_group(8)["status"], "inactive")
+        self.assertEqual(self.synced_group(9)["status"], "inactive")
+        self.assertEqual(State(self.config).data["groups"]["8"]["last_reason"], "no_healthy_models")
+
+    def test_does_not_steal_key_of_later_selected_group_after_state_loss(self):
+        self.fake.healthy_group_ids = {7, 9}
+        self.cycle()
+        # Lose state.json so key ownership for group 9 must be discovered from key name/group_id.
+        self.config.state_file.unlink()
+        self.fake.healthy_group_ids = {8, 9}  # rank order: 8 before 9; 7 is surplus
+        self.config.sync_limits = {"openai": 2}
+        self.fake.key_count_limit = True
+        key9_id = next(k["id"] for k in self.fake.keys if k["group_id"] == 9)
+        key7_id = next(k["id"] for k in self.fake.keys if k["group_id"] == 7)
+
+        report = self.cycle()
+
+        self.assertEqual((report["pending"], report["reused_upstream_keys"]), (0, 1))
+        self.assertEqual(next(k["group_id"] for k in self.fake.keys if k["id"] == key9_id), 9)
+        self.assertEqual(next(k["group_id"] for k in self.fake.keys if k["id"] == key7_id), 8)
+        self.assertEqual(self.synced_group(7)["status"], "inactive")
+        self.assertEqual(self.synced_group(8)["status"], "active")
+        self.assertEqual(self.synced_group(9)["status"], "active")
 
     def test_expired_session_refreshes_and_persists_rotated_token(self):
         state = State(self.config)

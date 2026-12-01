@@ -17,7 +17,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sync_sub2api import (DEFAULT_ACCOUNT_CONCURRENCY, DEFAULT_PRICE_SYNC_PLATFORMS, DEFAULT_PROVIDERS_MIN_GROUPS,
                           PROGRESS, APIError, Client,
-                          Config, State, SyncError, Synchronizer, account_concurrency, platform_limits, state_lock)
+                          Config, State, SyncError, Synchronizer, account_concurrency, platform_limits, select_usable,
+                          state_lock)
 from provider_ranking import PLATFORMS
 
 from .storage import Store
@@ -479,6 +480,9 @@ class Service:
             retry_platforms = config.sync_platforms | {rule["platform"] for rule in rules.values()
                                                       if not preview and rule["enabled"] and config.sync_accounts}
             snapshot = engine.load_snapshot(retry_platforms=retry_platforms)
+            if not preview and config.sync_accounts:
+                sync_candidates, _ = select_usable(*snapshot, config, engine.upstream.server_time)
+                engine.reserved_sync_groups = {row.source["id"] for row in sync_candidates}
             stable = {}
             for key, rule in rules.items():
                 if not preview and rule["enabled"] and config.sync_accounts:
@@ -496,6 +500,8 @@ class Service:
                 "pending": report["pending"], "errors": report["errors"],
                 "warnings": report.get("warnings", []), "preview": preview, "stable": stable,
                 "new_keys": report.get("new_upstream_keys", 0),
+                "reused_keys": report.get("reused_upstream_keys", 0),
+                "deactivated_surplus": report.get("deactivated_surplus", 0),
                 "concurrency_fixed": report.get("concurrency_fixed", 0),
                 "pricing_updated": report.get("pricing_updated", 0),
                 "billing_refreshed": report.get("billing_refreshed", 0)}

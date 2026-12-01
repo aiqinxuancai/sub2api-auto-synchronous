@@ -1090,5 +1090,63 @@ class WebTests(unittest.TestCase):
         schedule = self.service.store.get("low_cost:openai_schedule")
         self.assertAlmostEqual(schedule["next_rank"] - schedule["next_health"], 3 * 3600 - 7 * 60, delta=1)
 
+    def test_web_sync_with_preferred_groups_reuses_keys_and_deactivates_surplus(self):
+        # Seed 2 active ordinary groups (#7, #8) + 2 active preferred groups (#7) before hitting key limit.
+        self.sites.fake.healthy_group_ids = {7, 8}
+        self.service.save_config({"sync_platform_limits": {"openai": 0}, "max_new_keys": 10})
+        self.rules(new_rule("low_cost", "openai", enabled=True), new_rule("best_source", "openai", enabled=True))
+        first = self.job("/jobs/sync")
+        self.assertEqual(first["status"], "success", first)
+        self.assertEqual(len(self.sites.fake.keys), 2)
+        key7_id = next(key["id"] for key in self.sites.fake.keys if key["group_id"] == 7)
+        # Now cap ordinary OpenAI to top 1, make #9 rank #1 (new, needs a key), keep #7 as preferred route
+        # while #8 is surplus, and enforce upstream key count limit.
+        self.sites.fake.healthy_group_ids = {7, 9}
+        self.sites.fake.provider_overrides[9] = {"success_rates": {"1h": 1}}
+        self.service.save_config({"sync_platform_limits": {"openai": 1}})
+        self.sites.fake.key_count_limit = True
+        self.sites.fake.requests.clear()
+
+        synced = self.job("/jobs/sync")
+
+        self.assertEqual(synced["status"], "success", synced)
+        self.assertEqual(synced["result"]["pending"], 0)
+        self.assertEqual(synced["result"]["reused_keys"], 1)
+        self.assertEqual(synced["result"]["deactivated_surplus"], 2)  # ordinary #7 and #8 deactivated
+        self.assertEqual(len(self.sites.fake.keys), 2)
+        # Preferred groups keep #7's key untouched; only surplus #8's key was reused for #9.
+        self.assertEqual(next(key["group_id"] for key in self.sites.fake.keys if key["id"] == key7_id), 7)
+        self.assertEqual(next(key["group_id"] for key in self.sites.fake.keys if key["id"] != key7_id), 9)
+        ordinary = {row["upstream_id"]: row["status"] for row in self.client.get("/api/groups").json()["items"]}
+        self.assertEqual((ordinary[9], ordinary[7], ordinary[8]), ("active", "inactive", "inactive"))
+        # Overview active count = 1 ordinary + 2 preferred = 3.
+        overview = self.client.get("/api/overview").json()
+        self.assertEqual(overview["stats"]["active"], 3)
+        self.assertFalse(any(method == "POST" and path.endswith("/keys")
+                             for method, path, _ in self.sites.fake.requests))
+
+    def test_preferred_group_reuses_idle_inactive_key_under_key_count_limit(self):
+        self.sites.fake.healthy_group_ids = {7, 8}
+        self.service.save_config({"sync_platform_limits": {"openai": 0}, "max_new_keys": 10})
+        self.job("/jobs/sync")
+        # Retire ordinary #8 so its owned upstream key becomes idle (Tier 1), while #7 stays active.
+        self.service.save_config({"sync_platform_limits": {"openai": 1}})
+        self.sites.fake.healthy_group_ids = {7}
+        self.job("/jobs/sync")
+        key7_id = next(key["id"] for key in self.sites.fake.keys if key["group_id"] == 7)
+        key8_id = next(key["id"] for key in self.sites.fake.keys if key["group_id"] == 8)
+        # Enable best_source when #9 is #1 and upstream key count limit is hit: should reuse idle key8, never active key7.
+        self.sites.fake.healthy_group_ids = {7, 9}
+        self.sites.fake.provider_overrides[9] = {"success_rates": {"1h": 1}}
+        self.rules(new_rule("best_source", "openai", enabled=True))
+        self.sites.fake.key_count_limit = True
+
+        job = self.job("/jobs/best-source")
+
+        self.assertEqual(job["status"], "success", job)
+        self.assertEqual((job["result"]["pending"], job["result"]["upstream_id"]), (0, 9))
+        self.assertEqual(next(key["group_id"] for key in self.sites.fake.keys if key["id"] == key7_id), 7)
+        self.assertEqual(next(key["group_id"] for key in self.sites.fake.keys if key["id"] == key8_id), 9)
+
 if __name__ == "__main__":
     unittest.main()

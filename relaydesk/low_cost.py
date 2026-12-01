@@ -211,6 +211,23 @@ class StableGroupSelector:
                 raise
             engine.key_creation_blocked = True
             key = None
+        if key is None:
+            pool_ids = {row.source["id"] for row in pool}
+            extra_groups = pool_ids | set(engine.reserved_sync_groups)
+            if type(current_id) is int:
+                extra_groups.add(current_id)
+            extra_keys = {key_id for source, key_id in (self.mapping.get("keys") or {}).items()
+                          if type(key_id) is int and source.isdigit() and int(source) in extra_groups}
+            reuse_context = engine.build_key_reuse_context(
+                local_groups, accounts, selected_ids=set(engine.reserved_sync_groups),
+                extra_reserved_group_ids=extra_groups, extra_reserved_key_ids=extra_keys,
+                allow_surplus_deactivation=False)
+            previous_blocked = engine.key_creation_blocked
+            engine.key_creation_blocked = True
+            try:
+                key = engine._get_key(group_id, reuse_context=reuse_context)
+            finally:
+                engine.key_creation_blocked = previous_blocked
         if key is None and not manual:
             # Creation limits must not prevent failover to a candidate with a retained Key.
             for alternative in (row for row in pool if row.source["id"] != group_id):  # preferred first
