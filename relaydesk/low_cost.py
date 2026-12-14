@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 
 from provider_ranking import detector_passed, ranked_items
 from sync_sub2api import (PROBE_REFRESH_REASONS, APIError, SyncError, changed_fields, ensure_account_binding, group_label,
-                          progress, select_usable, with_stats)
+                          progress, retained_models, retention_note, select_usable, with_stats)
 
 from .rules import rule_key, rule_label
 from .scoring import score_candidates
@@ -55,6 +55,11 @@ def missing_models(required, models):
     """Required keywords that no model name contains (case-insensitive substring match)."""
     names = [model.casefold() for model in models]
     return [keyword for keyword in required if not any(keyword.casefold() in name for name in names)]
+
+
+def by_coverage(rows, protected):
+    """Channels lacking the fewest of the currently routed models first; ties keep the preferred order."""
+    return sorted(rows, key=lambda row: len(protected - set(row.models)))
 
 
 @dataclass
@@ -112,7 +117,7 @@ class StableGroupSelector:
         return self._result(result, decision)
 
     def _refresh_billing(self, context, rates, group, account, result):
-        """A kept route still bills at its current channel's upstream rate and prices."""
+        """A kept route gains models its channel newly declares and bills at the channel's upstream rate and prices."""
         current_id = self.mapping.get("upstream_id")
         source = context.source_groups.get(current_id)
         if group is None or source is None:
@@ -121,15 +126,25 @@ class StableGroupSelector:
         try:
             if source.get("platform") != self.platform:
                 raise SyncError(f"上游分组 {current_id}: 平台发生变化，请人工确认")
-            refresh = self.engine.billing_refresh(source, rates, context.source_items.get(current_id), group, account,
+            item = context.source_items.get(current_id)
+            added = self.engine.add_declared_models(
+                current_id, item if (item or {}).get("platform") == self.platform else None, group, account,
+                (self.mapping.get("keys") or {}).get(str(current_id)), self.mapping.get("key_digest"),
+                f"{self.label}：保留路由 {label}")
+            # Prices follow the allowlist, so they are worked out after any added models.
+            refresh = self.engine.billing_refresh(source, rates, item, group, account,
                                                   self.mapping.get("model_pricing_synced", False))
-            if not refresh.changed:
-                return
-            self.engine.apply_billing(group, account, refresh)
+            if refresh.changed:
+                self.engine.apply_billing(group, account, refresh)
         except SyncError as error:
             result["errors"].append({"upstream_id": current_id, "name": source.get("name"),
-                                     "error": f"保留路由的计费刷新失败：{error}"})
-            LOG.error("%s：保留路由 %s 的计费刷新失败：%s", self.label, label, error)
+                                     "error": f"保留路由的模型或计费刷新失败：{error}"})
+            LOG.error("%s：保留路由 %s 的模型或计费刷新失败：%s", self.label, label, error)
+            return
+        if added:
+            self.mapping["models"] = group["model_allowlist"]["models"]
+            LOG.info("%s：保留路由 %s，上游新增模型 %s，已加入白名单", self.label, label, "、".join(added))
+        if not refresh.changed:
             return
         self.mapping.update(source_rate=refresh.source_rate, local_rate=refresh.local_rate)
         if refresh.model_pricing is not None:
@@ -158,10 +173,29 @@ class StableGroupSelector:
                           {item["group_id"]: item for item in providers["items"]}, {group["id"]: group for group in groups},
                           missing)
         current_id = self.mapping.get("upstream_id")
+        # What users can call through this group now; a switch keeps as much of it as the candidates allow.
+        protected = ({model for model in self.mapping.get("models") or [] if isinstance(model, str)}
+                     if current_id is not None else set())
+        active = self.rule["enabled"] and config.sync_accounts
+        current_row = context.usable.get(current_id)
+        if current_row is not None and active:
+            # Required models above follow the hall's declaration as it is; only the routed models are retained.
+            previous = self.mapping.get("model_missing_since")
+            current_row.models, kept = retained_models(current_row.models, protected, previous, now)
+            if kept:
+                self.mapping["model_missing_since"] = kept
+            else:
+                self.mapping.pop("model_missing_since", None)
+            if note := retention_note(protected, current_row.models, kept, previous):
+                LOG.info("%s：当前渠道 %s %s", self.label, group_label(current_id, context.name(current_id)), note)
         plan = self.plan(context, mode, current_id)
         for candidate in plan.candidates:
             if candidate["reason"] == MISSING_MODELS:
                 candidate["missing_models"] = missing[candidate["upstream_id"]]
+            row = context.usable.get(candidate["upstream_id"])
+            if (candidate["eligible"] and row is not None and candidate["upstream_id"] != current_id
+                    and (lacking := sorted(protected - set(row.models)))):
+                candidate["lacks_current"] = lacking
         if plan.switch_reason == MISSING_MODELS:
             LOG.info("%s：当前渠道 %s 缺少必需模型（%s），重新选择", self.label,
                      group_label(current_id, context.name(current_id)), "、".join(missing[current_id]))
@@ -176,18 +210,28 @@ class StableGroupSelector:
         accounts = engine.target.list_all("/admin/accounts")
         group = self._discover(local_groups, "description", "local_group_id")
         account = self._discover(accounts, "notes", "local_account_id")
-        active = self.rule["enabled"] and config.sync_accounts
         if not active:
             return self._preserve(group, result, "selector_disabled", "paused")
         keep, switch_reason, pool = plan.keep, plan.switch_reason, plan.pool
+        options = by_coverage(pool, protected)  # failover order when the chosen channel has no Key
         if manual:
             selected = next(row for row in pool if row.source["id"] == upstream_id)
             keep, decision, switch_reason = False, "manual", "manual_switch"
         elif keep:
             selected, decision = plan.current, "retained"
         else:
-            selected = pool[0] if pool else None
+            # A usable current channel is only left for better-ranked ones.
+            position = next((index for index, row in enumerate(pool) if row.source["id"] == current_id), None)
+            preferred = pool[:position] if position else pool
+            options = by_coverage(preferred, protected)
+            selected = options[0] if options else None
             decision = "selected" if current_id is None else "replaced"
+            if selected is not None and selected is not preferred[0]:
+                result["coverage_preferred"] = True
+                LOG.info("%s：%s 缺少当前模型 %s，改选能保留更多当前模型的 %s", self.label,
+                         group_label(preferred[0].source["id"], preferred[0].source.get("name")),
+                         "、".join(sorted(protected - set(preferred[0].models))),
+                         group_label(selected.source["id"], selected.source.get("name")))
         if selected is None:
             result["pending"] = 1
             reasons = {candidate["reason"] for candidate in plan.candidates}
@@ -230,7 +274,7 @@ class StableGroupSelector:
                 engine.key_creation_blocked = previous_blocked
         if key is None and not manual:
             # Creation limits must not prevent failover to a candidate with a retained Key.
-            for alternative in (row for row in pool if row.source["id"] != group_id):  # preferred first
+            for alternative in (row for row in options if row.source["id"] != group_id):  # preferred first
                 # Do not create another Key as a side effect of a per-cycle cap.
                 previous_blocked = engine.key_creation_blocked
                 engine.key_creation_blocked = True
@@ -240,6 +284,7 @@ class StableGroupSelector:
                     engine.key_creation_blocked = previous_blocked
                 if key is not None:
                     selected, group_id, keep, decision = alternative, alternative.source["id"], False, "fallback_existing_key"
+                    result.pop("coverage_preferred", None)  # described the first choice, not this fallback
                     LOG.warning("%s：Key 创建受限，改用已保留 Key 的可用候选 %s", self.label,
                                 group_label(group_id, alternative.source.get("name")))
                     break
@@ -249,6 +294,11 @@ class StableGroupSelector:
                         group_label(group_id, selected.source.get("name")))
             self._refresh_billing(context, rates, group, account, result)
             return self._preserve(group, result, "pending_upstream_key", "pending")
+        dropped = sorted(protected - set(selected.models)) if group_id != current_id else []
+        if dropped:
+            result["dropped_models"] = dropped
+            LOG.warning("%s：%s 不提供当前分组的模型 %s，切换后这些模型将不可用", self.label,
+                        group_label(group_id, selected.source.get("name")), "、".join(dropped))
         self.mapping.setdefault("keys", {})[str(group_id)] = key["id"]
         self.state.save()
         name = display_name(self.rule["name"], selected.source.get("name"))
@@ -296,6 +346,8 @@ class StableGroupSelector:
         if group.get("status") != "active":
             engine.target.request("PUT", f"/admin/groups/{group['id']}", {"status": "active"})
         self.mapping.pop("baseline_rate", None)
+        if group_id != current_id:
+            self.mapping.pop("model_missing_since", None)  # retention belongs to the channel it was observed on
         self.mapping.update(upstream_id=group_id, name=name, source_name=selected.source["name"],
                             source_rate=selected.source_rate, local_rate=selected.local_rate, models=selected.models,
                             key_digest=digest, status="active", reason="healthy_models", provider_rank=selected.provider_rank,

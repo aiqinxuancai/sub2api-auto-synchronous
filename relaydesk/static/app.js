@@ -201,9 +201,15 @@ const scoreMetrics = { price: '价格', rating: '评分', popularity: '人气', 
 const platformNames = { openai: 'OpenAI', deepseek: 'DeepSeek', zhipu: '智谱', kimi: 'Kimi', anthropic: 'Anthropic', grok: 'Grok', gemini: 'Gemini' };
 const strategyNames = { low_cost: '最低价', best_source: '最优源站' };
 const stableJobs = { low_cost: '/jobs/low-cost', best_source: '/jobs/best-source' };
+// Switches prefer channels that keep every model the group currently offers.
+function switchNote(data, usual) {
+  const target = !data.coverage_preferred ? usual : data.dropped_models?.length ? '缺少当前模型最少的渠道' : '能保留当前全部模型的渠道';
+  const dropped = data.dropped_models?.length ? `候选渠道都无法覆盖当前全部模型，不再提供：${data.dropped_models.join('、')}。` : '';
+  return `${reasons[data.switch_reason]}，已更换为${target}。${dropped}`;
+}
 function lowCostDecision(data) {
   if (data.decision === 'retained') return data.current_score_rank ? `当前渠道评分第 ${data.current_score_rank} 名，在允许范围内，继续保留。` : '当前渠道保持可用，继续保留。';
-  if (data.switch_reason && reasons[data.switch_reason]) return `${reasons[data.switch_reason]}，已更换为评分最高的渠道。`;
+  if (data.switch_reason && reasons[data.switch_reason]) return switchNote(data, '评分最高的渠道');
   if (data.decision === 'selected') return '已选用综合评分最高的渠道。';
   return '';
 }
@@ -279,7 +285,7 @@ function stableCard({ key, rule, status: data = {}, schedule = {} }) {
       summaryCell('默认排序', active && data.provider_rank ? `#${data.provider_rank}` : '—', active ? `跌出前 ${keepTop} 名时更换` : ''),
       summaryCell('适用倍率 · 上游 → 本地', rate),
       summaryCell('下一次检测', enabled ? `检测 ${date(schedule.next_rank)} · 每 ${rule.check_minutes} 分钟` : enableHint, undefined, true));
-    note = reasons[data.reason] || (data.switch_reason && reasons[data.switch_reason] ? `${reasons[data.switch_reason]}，已更换为默认排序第一个可用渠道。`
+    note = reasons[data.reason] || (data.switch_reason && reasons[data.switch_reason] ? switchNote(data, '默认排序第一个可用渠道')
       : data.decision === 'retained' ? `当前渠道仍在默认排序前 ${keepTop} 名内，继续保留。` : `跟随 providers 默认排序第 1 名，不跌出前 ${keepTop} 名就保持。`);
     label = `查看默认排序前 ${keepTop} 名`;
     renderRankedCandidates(list, data, rule);
@@ -295,6 +301,8 @@ function candidateReason(candidate) {
   const text = reasons[candidate.reason] || '不可用';
   return candidate.missing_models?.length ? `${text}：${candidate.missing_models.join('、')}` : text;
 }
+const lacksCurrent = candidate => candidate.eligible && candidate.lacks_current?.length > 0;
+const lacksText = candidate => lacksCurrent(candidate) ? `缺少当前模型：${candidate.lacks_current.join('、')}` : '';
 function candidateSwitch(candidate, data, rule) {
   const current = candidate.upstream_id === data.upstream_id;
   const button = el('button', 'button small candidate-switch', current ? '当前渠道' : '切换到此渠道');
@@ -304,7 +312,7 @@ function candidateSwitch(candidate, data, rule) {
   button.disabled = current || !candidate.eligible || !enabled || busy;
   button.title = current ? '当前正在使用此渠道' : !candidate.eligible ? candidateReason(candidate)
     : !enabled ? '请先启用此优选分组并开启同步转发账号' : busy ? '请等待当前任务完成'
-    : '切换前会重新检测；切换后仍按自动规则运行';
+    : `${lacksCurrent(candidate) ? `切换后不再提供：${candidate.lacks_current.join('、')}。` : ''}切换前会重新检测；切换后仍按自动规则运行`;
   button.onclick = () => action(() => runJob(stableJobs[rule.strategy],
     { mode: 'ranking', platform: rule.platform, upstream_id: candidate.upstream_id }, job => openJob(job)), button);
   return button;
@@ -320,7 +328,7 @@ function renderScoredCandidates(root, data, rule) {
   for (const candidate of data.candidates || []) {
     const row = el('div', 'candidate-row' + (candidate.eligible ? '' : ' ineligible'));
     const name = el('span'); name.append(document.createTextNode(candidate.name || `分组 #${candidate.upstream_id}`),
-      el('span', 'candidate-meta', candidate.eligible ? `大厅 #${candidate.provider_rank} · ${metricsText(candidate.metrics)}` : `大厅 #${candidate.provider_rank}`));
+      el('span', 'candidate-meta', candidate.eligible ? [`大厅 #${candidate.provider_rank}`, metricsText(candidate.metrics), lacksText(candidate)].filter(Boolean).join(' · ') : `大厅 #${candidate.provider_rank}`));
     if (candidate.eligible && candidate.parts) name.append(scoreBar(candidate, data.weights));
     const value = el('strong', 'candidate-score');
     if (candidate.eligible && candidate.score != null) value.append(document.createTextNode(`${number(candidate.score, 1)} 分`), el('small', '', `${number(candidate.source_rate)} 倍`));
@@ -335,7 +343,9 @@ function renderScoredCandidates(root, data, rule) {
 function renderRankedCandidates(root, data, rule) {
   for (const candidate of data.candidates || []) {
     const row = el('div', 'candidate-row' + (candidate.eligible ? '' : ' ineligible'));
-    row.append(el('span', 'candidate-rank', `#${candidate.provider_rank}`), el('span', '', candidate.name || `分组 #${candidate.upstream_id}`),
+    const name = el('span', '', candidate.name || `分组 #${candidate.upstream_id}`);
+    if (lacksCurrent(candidate)) name.append(el('span', 'candidate-meta', lacksText(candidate)));
+    row.append(el('span', 'candidate-rank', `#${candidate.provider_rank}`), name,
       el('strong', 'candidate-score', candidate.eligible ? `${number(candidate.source_rate)} 倍` : candidateReason(candidate)),
       candidateSwitch(candidate, data, rule));
     if (candidate.upstream_id === data.upstream_id) row.classList.add('current');
@@ -940,7 +950,7 @@ function summary(job) {
   if (job.kind === 'connect') return result.message;
   if (job.kind === 'best_source') return result.pending ? '候选渠道等待上游 Key' : result.status === 'active' ? `${result.source_name} · 默认排序 #${result.provider_rank} · ${number(result.source_rate)} 倍 · ${result.decision === 'retained' ? '保持当前渠道' : '已更新渠道'}` : reasons[result.reason] || '检测完成';
   if (job.kind === 'low_cost') return result.pending ? '候选渠道等待上游 Key' : result.status === 'active' ? `${result.source_name} · ${result.score != null ? `${number(result.score, 1)} 分 · ` : ''}${number(result.source_rate)} 倍 · ${result.decision === 'retained' ? '保持当前渠道' : result.switch_reason === 'rank_dropped' ? '评分排名下降，已更换渠道' : '已更新渠道'}` : reasons[result.reason] || '检测完成';
-  if (['sync', 'preview'].includes(job.kind)) return `${result.usable_groups} 个可用分组 · ${result.usable_models} 个模型绑定${result.reused_keys ? ` · 复用 ${result.reused_keys} 个上游 Key` : ''}${result.deactivated_surplus ? ` · 停用 ${result.deactivated_surplus} 个溢出分组` : ''}${result.pending ? ` · ${result.pending} 组待同步` : ''}${result.concurrency_fixed ? ` · 修正 ${result.concurrency_fixed} 个账号并发` : ''}${result.pricing_updated ? ` · 更新 ${result.pricing_updated} 个分组价格` : ''}${result.billing_refreshed ? ` · 更新保留分组计费 ${result.billing_refreshed} 组` : ''}`;
+  if (['sync', 'preview'].includes(job.kind)) return `${result.usable_groups} 个可用分组 · ${result.usable_models} 个模型绑定${result.reused_keys ? ` · 复用 ${result.reused_keys} 个上游 Key` : ''}${result.deactivated_surplus ? ` · 停用 ${result.deactivated_surplus} 个溢出分组` : ''}${result.pending ? ` · ${result.pending} 组待同步` : ''}${result.concurrency_fixed ? ` · 修正 ${result.concurrency_fixed} 个账号并发` : ''}${result.pricing_updated ? ` · 更新 ${result.pricing_updated} 个分组价格` : ''}${result.billing_refreshed ? ` · 更新保留分组计费 ${result.billing_refreshed} 组` : ''}${result.models_added ? ` · 保留分组新增 ${result.models_added} 个模型` : ''}`;
   if (job.kind === 'refresh_users') return `已读取 ${result.count} 位成员`;
   if (job.kind === 'batch_users') return `创建 ${result.created.length} 位 · 跳过 ${result.skipped.length} 位${result.failed ? ` · 失败 ${result.failed} 位` : ''}`;
   if (job.kind === 'quota_reset') return `已重置 ${result.succeeded.length} 位 · $${number(result.amount)}${result.failed ? ` · ${result.failed} 位待处理` : ''}${result.usage && result.usage.missing < result.usage.users ? ` · 本期消费 ${money(result.usage.cost)}` : ''}`;
@@ -1060,6 +1070,8 @@ function renderJobDetail(job) {
       detail.append(el('p', '', `前 ${result.top_n || 10} 名中 ${result.candidates?.filter(row => row.eligible).length || 0} 个候选通过检测 · ${result.retained_keys || 0} 个上游 Key 保留复用`));
       if (result.score != null) detail.append(el('p', '', `综合评分 ${number(result.score, 1)} 分 · 评分第 ${result.score_rank || '—'} 名 · 允许下降 ${result.rank_tolerance ?? '—'} 名`));
       if (result.switch_reason && reasons[result.switch_reason]) detail.append(el('p', 'notice', `更换原因：${reasons[result.switch_reason]}`));
+      if (result.coverage_preferred) detail.append(el('p', 'notice', '排名靠前的候选缺少当前模型，已改选能保留更多当前模型的渠道。'));
+      if (result.dropped_models?.length) detail.append(el('p', 'notice', `新渠道不再提供：${result.dropped_models.join('、')}`));
     }
     if (result.preview) detail.append(el('p', 'notice', '本次为预览，未创建或修改站点资源。'));
     if (result.pending) detail.append(el('p', 'notice', ['low_cost', 'best_source'].includes(job.kind)

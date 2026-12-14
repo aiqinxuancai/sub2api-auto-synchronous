@@ -504,7 +504,8 @@ class Service:
                 "deactivated_surplus": report.get("deactivated_surplus", 0),
                 "concurrency_fixed": report.get("concurrency_fixed", 0),
                 "pricing_updated": report.get("pricing_updated", 0),
-                "billing_refreshed": report.get("billing_refreshed", 0)}
+                "billing_refreshed": report.get("billing_refreshed", 0),
+                "models_added": report.get("models_added", 0)}
 
     def _due_stable_mode(self, key, now=None):
         """First due check in cadence order; "ranking" comes first because it covers availability too."""

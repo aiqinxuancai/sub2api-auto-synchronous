@@ -163,6 +163,19 @@ class SelectionIntegrationTests(unittest.TestCase):
         self.assertEqual(report["usable_groups"], 0)
         self.assertEqual(report["excluded"][0]["reason"], "not_visible_in_hall")
 
+    def test_routes_retired_as_surplus_are_not_given_new_models_first(self):
+        self.all_healthy()
+        self.cycle()
+        self.fake.model_health["model-d"] = "failed"  # newly declared by every upstream group
+        self.config.sync_limits = {"openai": 1}
+        report = self.cycle()
+        self.assertEqual(report["models_added"], 0)
+        retired = [row for row in self.fake.local_groups if row.get("status") == "inactive"]
+        self.assertEqual(len(retired), 2)
+        self.assertTrue(all(row["model_allowlist"]["models"] == test_sync.DECLARED for row in retired))
+        kept = next(row for row in self.fake.local_groups if ":8]" in row.get("description", ""))
+        self.assertEqual(kept["model_allowlist"]["models"], test_sync.DECLARED + ["model-d"])
+
     def test_fatal_error_pending_count_uses_rank_order(self):
         self.all_healthy()
         self.fake.deny_groups = True
@@ -339,6 +352,74 @@ class LowCostTests(unittest.TestCase):
                          ("active", 1, "no_healthy_candidates", 8))
         self.assertTrue(self.fake.accounts[0]["schedulable"])
         self.assertEqual(self.fake.mutations(), [])
+
+    def routed_models(self, result):
+        group = next(row for row in self.fake.local_groups if row["id"] == result["local_group_id"])
+        account = next(row for row in self.fake.accounts if row["id"] == result["local_account_id"])
+        return group["model_allowlist"]["models"], sorted(account["credentials"]["model_mapping"])
+
+    def test_failover_prefers_a_channel_keeping_every_current_model(self):
+        self.fake.rates = {"7": .25, "8": .5, "9": .9}
+        self.assertEqual(self.check()["upstream_id"], 7)
+        self.declare(8, "model-a")  # the next-best channel lacks model-b and model-c
+        self.healthy = {8, 9}
+        with self.assertLogs("sub2api-sync", "INFO") as logs:
+            moved = self.check("health")
+        self.assertEqual((moved["upstream_id"], moved["switch_reason"], moved["coverage_preferred"]),
+                         (9, "source_unavailable", True))
+        self.assertNotIn("dropped_models", moved)
+        self.assertIn("「Bad」#8 缺少当前模型 model-b、model-c，改选能保留更多当前模型的 「Unknown」#9", "\n".join(logs.output))
+        lacking = next(row for row in moved["candidates"] if row["upstream_id"] == 8)
+        self.assertEqual((lacking["eligible"], lacking["lacks_current"]), (True, ["model-b", "model-c"]))
+        self.assertEqual(self.routed_models(moved), (test_sync.DECLARED, test_sync.DECLARED))
+        # Only a channel lacking models is left: it is still used, and the dropped models are reported.
+        self.healthy = {8}
+        with self.assertLogs("sub2api-sync", "WARNING") as logs:
+            narrowed = self.check("health")
+        self.assertEqual((narrowed["upstream_id"], narrowed["dropped_models"]), (8, ["model-b", "model-c"]))
+        self.assertIn("「Bad」#8 不提供当前分组的模型 model-b、model-c", "\n".join(logs.output))
+        self.assertEqual(self.routed_models(narrowed), (["model-a"], ["model-a"]))
+
+    def test_rank_drop_moves_only_to_better_ranked_channels_keeping_the_most_models(self):
+        self.fake.rates = {"7": .5, "8": .6, "9": .7}
+        self.assertEqual(self.check()["upstream_id"], 7)
+        self.fake.rates = {"7": .9, "8": .6, "9": .7}  # 7 falls to third behind 8 and 9
+        self.declare(8, "model-a")
+        self.declare(9, "model-a", "model-b")
+        switched = self.check(low_cost_rank_tolerance=1)
+        # Neither better channel keeps every model; 9 lacks the fewest. Staying on 7 is not an option.
+        self.assertEqual((switched["upstream_id"], switched["switch_reason"], switched["dropped_models"]),
+                         (9, "rank_dropped", ["model-c"]))
+        self.assertTrue(switched["coverage_preferred"])
+
+    def test_current_channel_keeps_models_the_hall_briefly_leaves_out(self):
+        first = self.check()
+        self.declare(7, "model-a")  # model-b and model-c briefly missing from the hall
+        self.fake.requests.clear()
+        kept = self.check("health")
+        self.assertEqual((kept["upstream_id"], kept["decision"]), (7, "retained"))
+        self.assertEqual(kept["models"], test_sync.DECLARED)
+        self.assertEqual(self.routed_models(kept), (test_sync.DECLARED, test_sync.DECLARED))
+        self.assertEqual(self.fake.mutations(), [])
+        self.assertEqual(set(State(self.config).data["low_cost:openai"]["model_missing_since"]), {"model-b", "model-c"})
+        test_sync.SyncIntegrationTests.expire_missing_models(self, "low_cost:openai")
+        expired = self.check("health")
+        self.assertEqual(self.routed_models(expired), (["model-a"], ["model-a"]))
+        self.assertNotIn("model_missing_since", State(self.config).data["low_cost:openai"])
+        self.assertEqual(expired["local_group_id"], first["local_group_id"])
+
+    def test_kept_route_without_candidates_gains_newly_declared_models(self):
+        first = self.check()
+        self.healthy = set()
+        self.fake.model_health["model-d"] = "failed"  # newly declared by the routed channel
+        off = self.check("health")
+        self.assertEqual((off["reason"], off["upstream_id"]), ("no_healthy_candidates", 7))
+        models = test_sync.DECLARED + ["model-d"]
+        self.assertEqual(off["models"], models)
+        self.assertEqual(self.routed_models(off), (models, models))
+        account = next(row for row in self.fake.accounts if row["id"] == first["local_account_id"])
+        self.assertEqual(account["credentials"]["api_key"], self.fake.keys[0]["key"])
+        self.assertEqual(len(self.fake.keys), 1)
 
     def test_excluding_every_candidate_preserves_group(self):
         self.check()
@@ -729,6 +810,15 @@ class BestSourceTests(unittest.TestCase):
         self.assertEqual((off["status"], off["reason"], off["pending"]), ("active", "no_healthy_candidates", 1))
         self.assertEqual(off["upstream_id"], moved["upstream_id"])
         self.assertFalse(any(method == "DELETE" for method, _, _ in self.fake.requests))
+
+    def test_switch_skips_a_higher_rank_that_lacks_current_models(self):
+        self.assertEqual(self.check()["upstream_id"], 7)
+        self.fake.provider_overrides[8] = {"group_models": [{"model": "model-a"}]}
+        self.healthy = {8, 9}
+        moved = self.check()
+        self.assertEqual((moved["upstream_id"], moved["switch_reason"], moved["coverage_preferred"]),
+                         (9, "source_unavailable", True))
+        self.assertEqual(self.fake.local_groups[-1]["model_allowlist"]["models"], test_sync.DECLARED)
 
     def test_skips_unavailable_first_place_when_selecting(self):
         self.healthy = {8, 9}

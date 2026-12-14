@@ -329,9 +329,11 @@ class WebTests(unittest.TestCase):
                 with patch.object(Synchronizer, "_get_key", **options):
                     self.job("/jobs/sync")
                 row = next(row for row in self.client.get("/api/groups").json()["items"] if row["upstream_id"] == 7)
-                for field in ("name", "status", "models", "local_group_id", "key_id"):
+                for field in ("name", "status", "local_group_id", "key_id"):
                     self.assertEqual(row[field], before[field], field)
-                # The pending round refreshed the kept route's billing, so the installed rate is the new one.
+                # The pending round added the newly declared model to the kept route and refreshed its billing,
+                # so the installed models and rate are the new ones.
+                self.assertEqual(row["models"], before["models"] + ["model-d"])
                 self.assertEqual((row["local_rate"], row["source_rate"]), (.5, .5))
                 self.assertEqual(row["reason"], "sync_update_failed" if failure else "pending_upstream_key")
 

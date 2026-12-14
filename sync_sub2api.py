@@ -42,6 +42,9 @@ ROLE_LABELS = {"upstream": "上游", "target": "本地"}
 PROVIDERS_RETRY_DELAYS = (5, 10, 20)
 PROBE_REFRESH_REASONS = {"availability_unknown", "probe_expired"}
 DEFAULT_PROVIDERS_MIN_GROUPS = 10
+# A routed model the hall stops declaring stays allowed this long. The hall's model list can briefly
+# leave out a model the channel still serves; dropping it at once cuts users off until the next run.
+MODEL_RETENTION_SECONDS = 6 * 3600
 
 
 def progress(step: str, done: int | None = None, total: int | None = None) -> None:
@@ -602,6 +605,44 @@ def hall_prices(item: dict[str, Any]) -> dict[str, Any]:
             if isinstance(entry, dict) and isinstance(entry.get("model"), str)}
 
 
+def declared_models(item: dict[str, Any] | None) -> set[str]:
+    """Models a provider item declares for its upstream group."""
+    return {entry["model"] for entry in ((item or {}).get("group_models") or [])
+            if isinstance(entry, dict) and isinstance(entry.get("model"), str)}
+
+
+def retained_models(declared: Any, current: Any, missing_since: Any,
+                    now: datetime) -> tuple[list[str], dict[str, str]]:
+    """Declared models plus currently routed ones missing from the hall for less than MODEL_RETENTION_SECONDS.
+
+    `current` is what the route allows now and `missing_since` maps a model to when it was first seen
+    missing. Returns the models to route and the updated `missing_since` for the caller to store.
+    """
+    declared = set(declared)
+    since_by_model = missing_since if isinstance(missing_since, dict) else {}
+    kept: dict[str, str] = {}
+    for model in current or []:
+        if not isinstance(model, str) or model in declared:
+            continue
+        since = parse_time(since_by_model.get(model)) or now
+        if (now - since).total_seconds() < MODEL_RETENTION_SECONDS:
+            kept[model] = since.isoformat()
+    return sorted(declared | set(kept)), kept
+
+
+def retention_note(current: Any, models: list[str], kept: dict[str, str], previous: Any) -> str:
+    """Log text when a routed model first goes missing from the hall, or is finally removed."""
+    hours = f"{MODEL_RETENTION_SECONDS / 3600:g}"
+    newly_missing = set(kept) - set(previous if isinstance(previous, dict) else {})
+    removed = {model for model in current or [] if isinstance(model, str)} - set(models)
+    notes = []
+    if newly_missing:
+        notes.append(f"大厅暂未声明 {'、'.join(sorted(newly_missing))}，继续保留（满 {hours} 小时仍未恢复才移出白名单）")
+    if removed:
+        notes.append(f"{'、'.join(sorted(removed))} 已连续 {hours} 小时未在大厅声明，移出白名单")
+    return "；".join(notes)
+
+
 def healthy_card(card: Any, declared: set[str], item: dict[str, Any], now: datetime) -> bool:
     """A current healthy probe of a declared model, with the same model-card health as /providers."""
     if not isinstance(card, dict):
@@ -668,8 +709,7 @@ def select_usable(groups: list[dict[str, Any]], rates: dict[str, Any],
     for item in ranked:
         group_id, platform = item["group_id"], item["platform"]
         group = groups_by_id.get(group_id)
-        declared = {m["model"] for m in (item.get("group_models") or [])
-                    if isinstance(m, dict) and isinstance(m.get("model"), str)}
+        declared = declared_models(item)
         expires = parse_time(item.get("probe_expires_at"))
         usable = (group is not None and group.get("platform") == platform and group.get("status") == "active"
                   and (not config.group_ids or group_id in config.group_ids)
@@ -715,8 +755,7 @@ def select_usable(groups: list[dict[str, Any]], rates: dict[str, Any],
         if reason:
             excluded[group_id] = reason
             continue
-        declared = {m["model"] for m in item.get("group_models", [])
-                    if isinstance(m, dict) and isinstance(m.get("model"), str)}
+        declared = declared_models(item)
         if not any(healthy_card(card, declared, item, now) for card in item.get("model_cards", [])):
             excluded[group_id] = "no_healthy_models"
             continue
@@ -855,6 +894,7 @@ class Synchronizer:
         self.concurrency_fixed = 0
         self.pricing_updated = 0
         self.billing_refreshed = 0  # preserved routes whose rate or prices followed the upstream
+        self.models_added = 0  # models newly declared upstream and added to preserved routes
         self.key_creation_blocked = False
         self.keys: list[dict[str, Any]] | None = None
         self.reserved_sync_groups: set[int] = set()
@@ -928,6 +968,83 @@ class Synchronizer:
             account.update(refresh.account_fields)
         self.pricing_updated += "model_pricing" in refresh.group_fields
         self.billing_refreshed += refresh.changed
+
+    def _route_key(self, group_id: int, key_id: Any, digest: Any) -> dict[str, Any] | None:
+        """The upstream Key a kept route already uses, read without creating or rebinding any Key."""
+        if type(key_id) is not int or not isinstance(digest, str):
+            return None
+        if self.keys is None:
+            self.keys = self.upstream.list_all("/keys")
+        key = next((item for item in self.keys if item.get("id") == key_id), None)
+        if key is None or not self._key_is_usable(key, group_id):
+            return None
+        if not isinstance(key.get("key"), str) or not key["key"] or "*" in key["key"] or "..." in key["key"]:
+            fetched = self.upstream.request("GET", f"/keys/{key_id}")
+            if isinstance(fetched, dict):
+                key.update(fetched)
+        secret = key.get("key")
+        if (not isinstance(secret, str) or not secret or "*" in secret or "..." in secret
+                or hashlib.sha256(secret.encode()).hexdigest() != digest):
+            return None
+        return key
+
+    def add_declared_models(self, group_id: int, item: dict[str, Any] | None, group: dict[str, Any] | None,
+                            account: dict[str, Any] | None, key_id: Any, digest: Any, label: str) -> list[str]:
+        """Add models the channel newly declares to an active route kept as it is; nothing is removed.
+
+        The account is written first, with the Key it already uses, so the group never allows a model
+        its account cannot serve. Returns the added models; [] when the Key cannot be confirmed.
+        """
+        if group is None or group.get("status") != "active" or item is None:
+            return []
+        allowlist = group.get("model_allowlist") or {}
+        current = [model for model in allowlist.get("models") or [] if isinstance(model, str)]
+        added = sorted(declared_models(item) - set(current))
+        if not added or self.config.dry_run:
+            return added
+        if self.config.sync_accounts:
+            if account is None:
+                return []
+            credentials = dict(account.get("credentials") or {})
+            mapping = credentials.get("model_mapping")
+            if isinstance(mapping, dict) and mapping:  # an empty mapping already lets every model through
+                key = self._route_key(group_id, key_id, digest)
+                if key is None:
+                    LOG.info("%s：上游新增模型 %s，但无法确认当前使用的 Key，暂不补充", label, "、".join(added))
+                    return []
+                credentials.update(base_url=credentials.get("base_url") or self.config.upstream_base,
+                                   api_key=key["key"], model_mapping={**mapping, **{model: model for model in added}})
+                self.target.request("PUT", f"/admin/accounts/{account['id']}", {"credentials": credentials})
+                credentials.pop("api_key")
+                account["credentials"] = credentials
+        updated = {"enabled": allowlist.get("enabled", True), "models": sorted(set(current) | set(added))}
+        self.target.request("PUT", f"/admin/groups/{group['id']}", {"model_allowlist": updated})
+        group["model_allowlist"] = updated
+        self.models_added += len(added)
+        return added
+
+    def _retain_models(self, selected: list[SelectedGroup], managed_groups: dict[int, dict[str, Any]],
+                       report: dict[str, Any]) -> None:
+        """Keep models an active route allows while the hall briefly leaves them out of its declaration."""
+        now = self.upstream.server_time
+        for row, entry in zip(selected, report["groups"]):
+            group_id = row.source["id"]
+            local = managed_groups.get(group_id)
+            current = ((local.get("model_allowlist") or {}).get("models") or []
+                       if local is not None and local.get("status") == "active" else [])
+            mapping = self.state.data["groups"].get(str(group_id), {})
+            previous = mapping.get("model_missing_since")
+            models, kept = retained_models(row.models, current, previous, now)
+            note = retention_note(current, models, kept, previous)
+            if not self.config.dry_run:
+                if kept:
+                    self.state.data["groups"].setdefault(str(group_id), {})["model_missing_since"] = kept
+                else:
+                    mapping.pop("model_missing_since", None)
+                if note:
+                    LOG.info("%s：%s", group_label(group_id, row.source.get("name")), note)
+            row.models = entry["models"] = models
+        report["usable_models"] = sum(len(row.models) for row in selected)
 
     def _discover(self, local: list[dict[str, Any]], field_name: str,
                   mapping_name: str) -> dict[int, dict[str, Any]]:
@@ -1320,39 +1437,59 @@ class Synchronizer:
 
     def _refresh_preserved(self, group_ids: list[int], managed_groups: dict[int, dict[str, Any]],
                            managed_accounts: dict[int, dict[str, Any]], groups: list[dict[str, Any]],
-                           rates: dict[str, Any], providers: dict[str, Any], report: dict[str, Any]) -> None:
-        """Routes kept outside this round's update still bill at the upstream's current rate and prices."""
+                           rates: dict[str, Any], providers: dict[str, Any], report: dict[str, Any],
+                           retiring_platforms: set[str] = frozenset()) -> None:
+        """Routes kept outside this round's update gain newly declared models and bill at current upstream prices.
+
+        Models are only added, never removed; routes on `retiring_platforms` are about to be retired this round.
+        """
         sources = {group["id"]: group for group in groups}
         items = {as_int(str(item.get("group_id", "")), "provider group_id"): item for item in providers["items"]}
         targets = [group_id for group_id in group_ids if group_id in managed_groups and group_id in sources]
         if targets:
-            progress(f"检查 {len(targets)} 个保留分组的倍率与价格")
+            progress(f"检查 {len(targets)} 个保留分组的模型、倍率与价格")
         for group_id in targets:
             group, source = managed_groups[group_id], sources[group_id]
             account = managed_accounts.get(group_id)
             label = group_label(group_id, source.get("name"))
-            priced = self.state.data["groups"].get(str(group_id), {}).get("model_pricing_synced", False)
+            mapping = self.state.data["groups"].get(str(group_id), {})
+            priced = mapping.get("model_pricing_synced", False)
             try:
                 if source.get("platform") != group.get("platform"):
                     raise SyncError(f"上游分组 {group_id}: 平台发生变化，请人工确认映射")
-                refresh = self.billing_refresh(source, rates, items.get(group_id), group, account, priced)
-                if not refresh.changed:
-                    continue
-                report["actions"].append({"upstream_id": group_id, "action": "refresh_billing",
-                                          "group_fields": sorted(refresh.group_fields),
-                                          "account_fields": sorted(refresh.account_fields)})
-                if self.config.dry_run:
+                item = items.get(group_id)
+                added = []
+                if (item is not None and item.get("platform") == group.get("platform")
+                        and group.get("platform") not in retiring_platforms):
+                    added = self.add_declared_models(group_id, item, group, account, mapping.get("upstream_key_id"),
+                                                     mapping.get("key_digest"), label)
+                if added:
+                    report["actions"].append({"upstream_id": group_id, "action": "add_models", "models": added})
+                # Prices follow the allowlist, so they are worked out after any added models.
+                refresh = self.billing_refresh(source, rates, item, group, account, priced)
+                if refresh.changed:
+                    report["actions"].append({"upstream_id": group_id, "action": "refresh_billing",
+                                              "group_fields": sorted(refresh.group_fields),
+                                              "account_fields": sorted(refresh.account_fields)})
+                if self.config.dry_run or not (added or refresh.changed):
                     continue
                 previous_rate = group.get("rate_multiplier")
-                self.apply_billing(group, account, refresh)
+                if refresh.changed:
+                    self.apply_billing(group, account, refresh)
             except SyncError as error:
                 report["errors"].append({"upstream_id": group_id, "name": source.get("name"),
-                                         "error": f"保留分组的计费刷新失败：{error}"})
-                LOG.error("%s：保留分组的计费刷新失败：%s", label, error)
+                                         "error": f"保留分组的模型或计费刷新失败：{error}"})
+                LOG.error("%s：保留分组的模型或计费刷新失败：%s", label, error)
                 if isinstance(error, APIError) and error.status in {401, 403, 429}:
                     break
                 continue
             mapping = self.state.data["groups"].setdefault(str(group_id), {})
+            if added:
+                mapping["models"] = group["model_allowlist"]["models"]
+                LOG.info("%s：保留现有路由，上游新增模型 %s，已加入白名单", label, "、".join(added))
+            if not refresh.changed:
+                self.state.save()
+                continue
             mapping.update({"last_rate": refresh.local_rate, "source_rate": refresh.source_rate})
             if refresh.model_pricing is not None:
                 mapping["model_pricing_synced"] = bool(refresh.model_pricing)
@@ -1524,6 +1661,7 @@ class Synchronizer:
                                 "models": (local_group.get("model_allowlist") or {}).get("models", [])})
                 if group_id in managed_accounts:
                     mapping["local_account_id"] = managed_accounts[group_id]["id"]
+        self._retain_models(selected, managed_groups, report)
         selected_ids = {group.source["id"] for group in selected}
         reclaimable_platforms = self._surplus_platforms(selected, excluded, source_by_id)
         reuse_context = self.build_key_reuse_context(
@@ -1651,7 +1789,9 @@ class Synchronizer:
         if halted:
             LOG.warning("本轮同步已中止，保留分组的计费刷新留待下一轮")
         else:
-            self._refresh_preserved(preserved, managed_groups, managed_accounts, groups, rates, providers, report)
+            retiring = self._surplus_platforms(selected, excluded, source_by_id, ready_ids=ready_ids)
+            self._refresh_preserved(preserved, managed_groups, managed_accounts, groups, rates, providers, report,
+                                    retiring_platforms=retiring)
             self._deactivate_surplus_groups(selected, ready_ids, excluded, source_by_id,
                                             managed_groups, managed_accounts, report)
         if not self.config.dry_run:
@@ -1684,6 +1824,7 @@ class Synchronizer:
         report["concurrency_fixed"] = self.concurrency_fixed
         report["pricing_updated"] = self.pricing_updated
         report["billing_refreshed"] = self.billing_refreshed
+        report["models_added"] = self.models_added
         write_private_json(self.config.report_file, report)
         LOG.info("%s完成；错误=%d 待后续同步=%d；报告：%s",
                  "预览" if self.config.dry_run else "同步", len(report["errors"]),

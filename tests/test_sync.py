@@ -13,8 +13,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import call, patch
 
-from sync_sub2api import (PROGRESS, APIError, Client, Config, State, SyncError, Synchronizer, changed_fields, ensure_account_binding,
-                          hall_model_pricing, hall_stats, select_usable, stats_text)
+from sync_sub2api import (MODEL_RETENTION_SECONDS, PROGRESS, APIError, Client, Config, State, SyncError, Synchronizer,
+                          changed_fields, ensure_account_binding, hall_model_pricing, hall_stats, select_usable, stats_text)
 
 
 DECLARED = ["model-a", "model-b", "model-c"]  # FakeSites' group models; only model-a is healthy by default
@@ -526,14 +526,69 @@ class SyncIntegrationTests(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.fake.mutations(), [])
         self.assertEqual(group["model_allowlist"]["models"], DECLARED)
-        # The upstream group's own model list decides the allowlist and the account mapping.
+        # The upstream group's own model list decides the allowlist and the account mapping: a new
+        # model is added at once, one it stops declaring stays for MODEL_RETENTION_SECONDS first.
         del self.fake.model_health["model-c"]
         self.fake.model_health["model-d"] = "failed"
+        self.cycle()
+        retained = ["model-a", "model-b", "model-c", "model-d"]
+        self.assertEqual(group["model_allowlist"]["models"], retained)
+        self.assertEqual(account["credentials"]["model_mapping"], {model: model for model in retained})
+        self.expire_missing_models()
         self.cycle()
         models = ["model-a", "model-b", "model-d"]
         self.assertEqual(group["model_allowlist"]["models"], models)
         self.assertEqual(account["credentials"]["model_mapping"], {model: model for model in models})
+        self.assertNotIn("model_missing_since", State(self.config).data["groups"]["7"])
         self.assertEqual(len(self.fake.keys), 1)
+
+    def expire_missing_models(self, state_key=None):
+        """Move every recorded `missing since` time past the retention window."""
+        state = State(self.config)
+        mappings = [state.data[state_key]] if state_key else list(state.data["groups"].values())
+        expired = (datetime.now(timezone.utc) - timedelta(seconds=MODEL_RETENTION_SECONDS + 60)).isoformat()
+        for mapping in mappings:
+            missing = mapping.get("model_missing_since") or {}
+            for model in missing:
+                missing[model] = expired
+        state.save()
+
+    def test_models_the_hall_briefly_leaves_out_stay_routable(self):
+        self.cycle()
+        group, account = self.synced_group(), self.fake.accounts[0]
+        routes = self.routes(group, account)
+        self.fake.provider_overrides[7] = {"group_models": [{"model": "model-a"}]}  # model-b/c briefly left out
+        self.fake.requests.clear()
+        with self.assertLogs("sub2api-sync", "INFO") as logs:
+            self.cycle()
+        self.assertIn("「Alpha」#7：大厅暂未声明 model-b、model-c，继续保留", "\n".join(logs.output))
+        self.assertEqual(self.routes(group, account), routes)
+        self.assertEqual([path for _, path, _ in self.fake.mutations()], [])
+        self.assertEqual(set(State(self.config).data["groups"]["7"]["model_missing_since"]), {"model-b", "model-c"})
+        # The hall lists model-b again: it is no longer tracked, model-c keeps its original start time.
+        started = State(self.config).data["groups"]["7"]["model_missing_since"]["model-c"]
+        self.fake.provider_overrides[7] = {"group_models": [{"model": "model-a"}, {"model": "model-b"}]}
+        with self.assertLogs("sub2api-sync", "INFO") as logs:
+            self.cycle()
+        self.assertNotIn("暂未声明", "\n".join(logs.output))  # only the first absence is logged
+        self.assertEqual(State(self.config).data["groups"]["7"]["model_missing_since"], {"model-c": started})
+        self.assertEqual(self.routes(group, account), routes)
+        # Still missing after the window: removed from both the allowlist and the account mapping.
+        self.expire_missing_models()
+        with self.assertLogs("sub2api-sync", "INFO") as logs:
+            self.cycle()
+        self.assertIn("model-c 已连续 6 小时未在大厅声明，移出白名单", "\n".join(logs.output))
+        self.assertEqual(group["model_allowlist"]["models"], ["model-a", "model-b"])
+        self.assertEqual(account["credentials"]["model_mapping"], {"model-a": "model-a", "model-b": "model-b"})
+
+    def test_reenabled_route_takes_the_declared_models_without_retention(self):
+        self.cycle()
+        group = self.synced_group()
+        group["status"] = "inactive"  # e.g. retired as surplus earlier
+        self.fake.provider_overrides[7] = {"group_models": [{"model": "model-a"}]}
+        self.cycle()
+        self.assertEqual((group["status"], group["model_allowlist"]["models"]), ("active", ["model-a"]))
+        self.assertNotIn("model_missing_since", State(self.config).data["groups"]["7"])
 
     def test_state_loss_recovers_mapping_from_markers_and_reuses_key(self):
         self.cycle()
@@ -684,19 +739,26 @@ class SyncIntegrationTests(unittest.TestCase):
         self.assertEqual((self.fake.local_groups, self.fake.accounts, self.fake.keys), before)
         self.assertEqual(self.fake.mutations(), [])
         self.assertEqual(State(self.config).data["groups"]["7"]["last_status"], "active")
-        # A pending Key can last for days: the route stays as it is, only its billing follows the upstream.
+        # A pending Key can last for days: the route keeps its Key, status and bindings; it gains models the
+        # upstream newly declares (account first, with the Key it already uses) and bills at the upstream rate.
         self.fake.requests.clear()
         engine = Synchronizer(self.config, State(self.config))
         with patch.object(engine, "_get_key", return_value=None):
             report = engine.cycle()
-        self.assertEqual((report["pending"], report["billing_refreshed"]), (1, 1))
+        self.assertEqual((report["pending"], report["billing_refreshed"], report["models_added"]), (1, 1, 1))
+        self.assertIn({"upstream_id": 7, "action": "add_models", "models": ["model-d"]}, report["actions"])
         group, account = self.synced_group(), self.fake.accounts[0]
+        models = DECLARED + ["model-d"]
+        credentials = {**before[1][0]["credentials"], "model_mapping": {model: model for model in models}}
         self.assertEqual(self.fake.mutations(), [
+            ("PUT", f"/down/api/v1/admin/accounts/{account['id']}", {"credentials": credentials}),
+            ("PUT", f"/down/api/v1/admin/groups/{group['id']}", {"model_allowlist": {"enabled": True, "models": models}}),
             ("PUT", f"/down/api/v1/admin/groups/{group['id']}", {"rate_multiplier": .5}),
             ("PUT", f"/down/api/v1/admin/accounts/{account['id']}", {"rate_multiplier": .5})])
-        self.assertEqual(group["model_allowlist"], before[0][-1]["model_allowlist"])
-        self.assertEqual(account["credentials"], before[1][0]["credentials"])
+        self.assertEqual(account["credentials"]["api_key"], before[1][0]["credentials"]["api_key"])
+        self.assertEqual((group["status"], account["group_ids"]), (before[0][-1]["status"], before[1][0]["group_ids"]))
         self.assertEqual(self.fake.keys, before[2])
+        self.assertEqual(State(self.config).data["groups"]["7"]["models"], models)
         stored = State(self.config).data["groups"]["7"]
         self.assertEqual((stored["last_status"], stored["last_rate"], stored["source_rate"]), ("active", .5, .5))
         self.assertEqual(self.cycle()["errors"], [])
@@ -795,6 +857,64 @@ class SyncIntegrationTests(unittest.TestCase):
         self.fake.requests.clear()
         self.assertEqual(self.cycle()["billing_refreshed"], 0)
         self.assertEqual(self.fake.mutations(), [])
+
+    def test_kept_route_gains_newly_declared_models_with_its_own_key(self):
+        self.cycle()
+        group, account = self.synced_group(), self.fake.accounts[0]
+        keys = copy.deepcopy(self.fake.keys)
+        self.fake.health = "failed"  # no healthy model left: the route is kept as it is
+        self.fake.model_health["model-d"] = "failed"  # newly declared by the upstream group
+        self.config.dry_run = True
+        self.fake.requests.clear()
+        preview = self.cycle()
+        self.assertIn({"upstream_id": 7, "action": "add_models", "models": ["model-d"]}, preview["actions"])
+        self.assertEqual(self.fake.mutations(), [])
+        self.config.dry_run = False
+        with self.assertLogs("sub2api-sync", "INFO") as logs:
+            report = self.cycle()
+        self.assertEqual((report["usable_groups"], report["models_added"]), (0, 1))
+        self.assertIn("「Alpha」#7：保留现有路由，上游新增模型 model-d，已加入白名单", "\n".join(logs.output))
+        models = DECLARED + ["model-d"]
+        self.assertEqual(group["model_allowlist"], {"enabled": True, "models": models})
+        self.assertEqual(account["credentials"]["model_mapping"], {model: model for model in models})
+        self.assertEqual(account["credentials"]["api_key"], keys[0]["key"])
+        self.assertEqual((group["status"], account["status"], account["schedulable"]), ("active", "active", True))
+        self.assertEqual(self.fake.keys, keys)
+        # Kept routes only gain models: one the upstream stops declaring stays, and nothing is written.
+        del self.fake.model_health["model-c"]
+        self.fake.requests.clear()
+        self.cycle()
+        self.assertEqual(self.fake.mutations(), [])
+        self.assertEqual(group["model_allowlist"]["models"], models)
+
+    def test_kept_route_waits_for_new_models_when_its_key_cannot_be_confirmed(self):
+        self.cycle()
+        before = copy.deepcopy((self.fake.local_groups, self.fake.accounts))
+        state = State(self.config)
+        state.data["groups"]["7"]["key_digest"] = "0" * 64  # the account no longer matches the recorded Key
+        state.save()
+        self.fake.health = "failed"
+        self.fake.model_health["model-d"] = "failed"
+        self.fake.requests.clear()
+        with self.assertLogs("sub2api-sync", "INFO") as logs:
+            report = self.cycle()
+        self.assertEqual(report["models_added"], 0)
+        self.assertIn("「Alpha」#7：上游新增模型 model-d，但无法确认当前使用的 Key，暂不补充", "\n".join(logs.output))
+        self.assertEqual(self.fake.mutations(), [])
+        self.assertEqual((self.fake.local_groups, self.fake.accounts), before)
+
+    def test_kept_route_whose_account_takes_every_model_only_updates_the_group(self):
+        self.cycle()
+        group, account = self.synced_group(), self.fake.accounts[0]
+        account["credentials"]["model_mapping"] = {}  # an empty mapping lets every model through
+        self.fake.health = "failed"
+        self.fake.model_health["model-d"] = "failed"
+        self.fake.requests.clear()
+        self.cycle()
+        self.assertEqual(self.fake.mutations(), [
+            ("PUT", f"/down/api/v1/admin/groups/{group['id']}",
+             {"model_allowlist": {"enabled": True, "models": DECLARED + ["model-d"]}})])
+        self.assertEqual(account["credentials"]["model_mapping"], {})
 
     def test_groups_outside_the_sync_scope_keep_billing_current(self):
         self.fake.healthy_group_ids = {7, 8, 9}
