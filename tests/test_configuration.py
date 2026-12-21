@@ -567,6 +567,22 @@ class ConfigurationTests(unittest.TestCase):
                 expected_target_epoch=old_epoch,
             )
 
+        # target_key_prefix: validates 12-hex format, clears on new_site or explicit target_identity_base change,
+        # and filters adopted prefix out of target_identity_info()["foreign_key_prefixes"].
+        with self.assertRaisesRegex(SyncError, "12 位小写十六进制"):
+            service.save_config({"target_key_prefix": "not-a-prefix"})
+        service.store.put("report", {"foreign_key_prefixes": [{"target_id": "9203fa4e5a4a", "keys": 200, "matched_groups": 30}]})
+        self.assertEqual(len(service.target_identity_info()["foreign_key_prefixes"]), 1)
+        adopted_prefix = service.save_config({"target_key_prefix": "9203FA4E5A4A"})
+        self.assertEqual(adopted_prefix["target_key_prefix"], "9203fa4e5a4a")
+        self.assertEqual(service.target_identity_info()["target_id"], "9203fa4e5a4a")
+        self.assertEqual(service.target_identity_info()["foreign_key_prefixes"], [])
+        cleared_by_url = service.save_config({"target_identity_base": "https://other-id.example.org"})
+        self.assertEqual(cleared_by_url["target_key_prefix"], "")
+        service.save_config({"target_key_prefix": "abcdef012345"})
+        cleared_by_new_site = service.save_config({"target_base": "https://brand-new.example.org", "target_site_mode": "new_site"})
+        self.assertEqual(cleared_by_new_site["target_key_prefix"], "")
+
     def test_target_identity_startup_auto_adoption_recovers_keys_after_lan_switch(self):
         service = Service(self.root, start_scheduler=False)
         service.save_config({

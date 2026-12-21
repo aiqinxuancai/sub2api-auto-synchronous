@@ -242,33 +242,76 @@ function renderUpstreamIdentity() {
 }
 function renderTargetIdentity() {
   const identity = state.overview.target_identity;
-  const candidates = identity?.candidates || [], candidate = candidates[0];
+  const candidates = identity?.candidates || [];
+  const foreignPrefixes = identity?.foreign_key_prefixes || [];
+  const keyCandidate = candidates.find(entry => entry.keys > 0);
+  const foreignCandidate = foreignPrefixes[0];
+  const routeCandidate = !identity?.has_routes ? candidates[0] : null;
   const notice = $('#target-identity-notice'), details = $('#target-identity-details');
-  const showNotice = Boolean(!identity?.has_keys && candidate && (
-    candidate.matched_groups > 0 || !identity?.has_routes || state.overview.report?.pending > 0));
+  const adopt = $('#target-identity-adopt');
+  const showProfileKey = Boolean(!identity?.has_keys && keyCandidate);
+  const showForeign = Boolean(!showProfileKey && foreignCandidate && (!identity?.has_keys || state.overview.report?.pending > 0));
+  const showProfileRoute = Boolean(!showProfileKey && !showForeign && routeCandidate);
+  const showNotice = showProfileKey || showForeign || showProfileRoute;
   if (showNotice && notice.hidden) details.open = true;
   notice.hidden = !showNotice;
-  if (showNotice) {
+  if (showProfileKey || showProfileRoute) {
+    const candidate = showProfileKey ? keyCandidate : routeCandidate;
     $('#target-identity-notice-site').textContent = `找到原本地站点身份 ${candidate.identity_base}`;
     $('#target-identity-notice-counts').textContent = targetIdentityCounts(candidate);
-    $('#target-identity-adopt').dataset.targetIdentityBase = candidate.identity_base;
-    if (candidate.upstream_identity_base) $('#target-identity-adopt').dataset.upstreamIdentityBase = candidate.upstream_identity_base;
-    else delete $('#target-identity-adopt').dataset.upstreamIdentityBase;
+    adopt.textContent = '沿用原本地站点身份';
+    adopt.dataset.targetIdentityBase = candidate.identity_base;
+    delete adopt.dataset.targetKeyPrefix;
+    if (candidate.upstream_identity_base) adopt.dataset.upstreamIdentityBase = candidate.upstream_identity_base;
+    else delete adopt.dataset.upstreamIdentityBase;
+  } else if (showForeign) {
+    const suggested = foreignCandidate.suggested_identity_base;
+    $('#target-identity-notice-site').textContent = suggested
+      ? `上游检测到历史 Key（与 ${suggested} 一致）`
+      : `上游检测到历史 Key（前缀 ${foreignCandidate.target_id}）`;
+    const parts = [`${number(foreignCandidate.keys, 0)} 个上游 Key`];
+    if (foreignCandidate.matched_groups > 0) parts.push(`匹配 ${number(foreignCandidate.matched_groups, 0)} 个当前本地分组`);
+    parts.push(`当前本地前缀 ${identity.target_id}`);
+    $('#target-identity-notice-counts').textContent = parts.join(' · ');
+    delete adopt.dataset.upstreamIdentityBase;
+    if (suggested) {
+      adopt.textContent = `沿用 ${suggested}`;
+      adopt.dataset.targetIdentityBase = suggested;
+      delete adopt.dataset.targetKeyPrefix;
+    } else {
+      adopt.textContent = `沿用前缀 ${foreignCandidate.target_id}`;
+      delete adopt.dataset.targetIdentityBase;
+      adopt.dataset.targetKeyPrefix = foreignCandidate.target_id;
+    }
   }
 
-  const list = $('#target-identity-candidates'), listKey = JSON.stringify(candidates);
+  const list = $('#target-identity-candidates'), listKey = JSON.stringify({ candidates, foreignPrefixes });
   if (list.dataset.candidates === listKey) return;
   list.dataset.candidates = listKey;
-  list.hidden = !candidates.length;
-  list.replaceChildren(...candidates.map(entry => {
+  const rows = [];
+  for (const entry of candidates) {
     const row = el('div', 'identity-candidate'), copy = el('div');
     copy.append(el('strong', '', entry.identity_base), el('p', 'muted', targetIdentityCounts(entry)));
     const button = el('button', 'button small', '立即沿用');
     button.type = 'button'; button.dataset.targetIdentityBase = entry.identity_base;
     if (entry.upstream_identity_base) button.dataset.upstreamIdentityBase = entry.upstream_identity_base;
     row.append(copy, button);
-    return row;
-  }));
+    rows.push(row);
+  }
+  for (const entry of foreignPrefixes) {
+    const row = el('div', 'identity-candidate'), copy = el('div');
+    const title = entry.suggested_identity_base ? `${entry.suggested_identity_base}（上游前缀 ${entry.target_id}）` : `上游历史 Key 前缀 ${entry.target_id}`;
+    const desc = `${number(entry.keys, 0)} 个上游 Key` + (entry.matched_groups > 0 ? ` · 匹配 ${number(entry.matched_groups, 0)} 个当前本地分组` : '');
+    copy.append(el('strong', '', title), el('p', 'muted', desc));
+    const button = el('button', 'button small', '立即沿用');
+    button.type = 'button';
+    if (entry.suggested_identity_base) button.dataset.targetIdentityBase = entry.suggested_identity_base;
+    else button.dataset.targetKeyPrefix = entry.target_id;
+    row.append(copy, button);
+    rows.push(row);
+  }
+  list.hidden = !rows.length;
+  list.replaceChildren(...rows);
 }
 const scoreMetrics = { price: '价格', rating: '评分', popularity: '人气', cache: '缓存', latency: '延迟', success: '成功率' };
 const platformNames = { openai: 'OpenAI', deepseek: 'DeepSeek', zhipu: '智谱', kimi: 'Kimi', anthropic: 'Anthropic', grok: 'Grok', gemini: 'Gemini' };
@@ -586,8 +629,11 @@ function renderSettings() {
   note.hidden = !config.upstream_identity_base;
   note.textContent = config.upstream_identity_base ? `当前沿用原站点身份：${config.upstream_identity_base}（原有分组与成员绑定已保持）` : '';
   const targetNote = $('#target-identity-note');
-  targetNote.hidden = !config.target_identity_base;
-  targetNote.textContent = config.target_identity_base ? `当前沿用原本地站点身份：${config.target_identity_base}（历史 Key 归属与本地状态已保持）` : '';
+  const targetNoteParts = [];
+  if (config.target_identity_base) targetNoteParts.push(`原本地站点身份：${config.target_identity_base}`);
+  if (config.target_key_prefix) targetNoteParts.push(`原本地 Key 前缀：${config.target_key_prefix}`);
+  targetNote.hidden = !targetNoteParts.length;
+  targetNote.textContent = targetNoteParts.length ? `当前沿用${targetNoteParts.join(' · ')}（历史 Key 归属与本地状态已保持）` : '';
   renderPlatformLimits(config.sync_platform_limits || {});
   renderPricePlatforms(config.price_sync_platforms || []);
   $('#stable-rules').replaceChildren(...(config.stable_groups || []).map(rule => ruleCard(rule)));
@@ -806,7 +852,7 @@ function renderDomainSwitch() {
 function settingsDraft(side) {
   const result = {};
   for (const control of settingsFields()) {
-    if (side && (!control.name.startsWith(side + '_') || control.name === `${side}_identity_base`)) continue;
+    if (side && (!control.name.startsWith(side + '_') || control.name === `${side}_identity_base` || control.name === 'target_key_prefix')) continue;
     if (control.type === 'checkbox') result[control.name] = control.checked;
     else if (numericSettings.has(control.name)) result[control.name] = Number(control.value);
     else if (control.name === 'group_ids') {
@@ -825,8 +871,9 @@ function settingsDraft(side) {
     }
     if (!$('#target-domain-switch').hidden) {
       const mode = $('[data-target-site-mode]:checked').value;
-      const identityChanged = result.target_identity_base.trim() !== (state.overview.config.target_identity_base || '');
-      result.target_site_mode = mode;
+      const trimmedIdentity = result.target_identity_base.trim();
+      const identityChanged = trimmedIdentity !== (state.overview.config.target_identity_base || '');
+      if (!identityChanged || mode === 'new_site' || !trimmedIdentity) result.target_site_mode = mode;
       if (!identityChanged) delete result.target_identity_base;
     }
   }
@@ -979,7 +1026,7 @@ function adoptUpstreamIdentity(event) {
 $('#identity-adopt').onclick = adoptUpstreamIdentity;
 $('#upstream-identity-candidates').onclick = adoptUpstreamIdentity;
 function adoptTargetIdentity(event) {
-  const button = event.target.closest('button[data-target-identity-base]');
+  const button = event.target.closest('button[data-target-identity-base], button[data-target-key-prefix]');
   if (!button) return;
   if (state.settingsDirty) {
     toast('连接配置有未保存的更改，请先保存或放弃更改后再沿用原本地站点身份', true);
@@ -987,14 +1034,20 @@ function adoptTargetIdentity(event) {
   }
   const { config, config_revision: revision } = state.overview;
   const patch = {
-    target_identity_base: button.dataset.targetIdentityBase,
     expected_config: {
       upstream_base: config.upstream_base, upstream_email: config.upstream_email, target_base: config.target_base,
       ...(revision ? { revision } : {}),
     },
   };
+  let message = '已沿用原本地站点身份';
+  if (button.dataset.targetIdentityBase) {
+    patch.target_identity_base = button.dataset.targetIdentityBase;
+  } else if (button.dataset.targetKeyPrefix) {
+    patch.target_key_prefix = button.dataset.targetKeyPrefix;
+    message = `已沿用历史 Key 前缀 ${button.dataset.targetKeyPrefix}`;
+  }
   if (button.dataset.upstreamIdentityBase) patch.upstream_identity_base = button.dataset.upstreamIdentityBase;
-  action(() => saveSettings(patch, '已沿用原本地站点身份', { identityOnly: true }), button);
+  action(() => saveSettings(patch, message, { identityOnly: true }), button);
 }
 $('#target-identity-adopt').onclick = adoptTargetIdentity;
 $('#target-identity-candidates').onclick = adoptTargetIdentity;

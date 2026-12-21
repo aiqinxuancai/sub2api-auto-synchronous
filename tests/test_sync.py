@@ -1773,6 +1773,31 @@ class SyncIntegrationTests(unittest.TestCase):
         key7 = next(row for row in self.fake.keys if row["group_id"] == 7)
         self.assertEqual(key7["group_id"], 7)
 
+    def test_foreign_key_prefix_detection_suggests_https_and_allows_prefix_claim(self):
+        # Upstream already holds Keys created under https://<target> while fresh install points at http://<target>.
+        https_api = self.config.target_api.replace("http://", "https://", 1)
+        https_tid = hashlib.sha256(https_api.encode()).hexdigest()[:12]
+        self.fake.keys.append({
+            "id": 901, "name": f"sub2api-sync-{https_tid}-g7", "group_id": 7,
+            "status": "active", "key": "sk-foreign-https-key-901", "quota": 0, "quota_used": 0,
+        })
+        self.fake.key_count_limit = True
+        self.fake.healthy_group_ids = {8}
+        report = self.cycle()
+        self.assertEqual(report["pending"], 1)
+        foreign = report.get("foreign_key_prefixes") or []
+        self.assertEqual(len(foreign), 1)
+        self.assertEqual(foreign[0]["target_id"], https_tid)
+        self.assertEqual(foreign[0]["keys"], 1)
+        self.assertEqual(foreign[0]["suggested_identity_base"], self.config.target_base.replace("http://", "https://", 1))
+
+        # Adopting the 12-hex target_key_prefix immediately reuses the foreign upstream Key without knowing the URL.
+        self.config.target_key_prefix = https_tid
+        report2 = self.cycle()
+        self.assertEqual((report2["pending"], report2["reused_upstream_keys"]), (0, 1))
+        self.assertEqual(self.fake.keys[0]["group_id"], 8)
+        self.assertEqual(self.fake.keys[0]["name"], f"sub2api-sync-{https_tid}-g8")
+
     def test_invalid_rate_is_rejected_before_any_mutation(self):
         for value in ("NaN", "Infinity", -1, "bad"):
             self.fake.requests.clear()

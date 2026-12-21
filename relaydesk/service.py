@@ -61,7 +61,7 @@ def default_settings():
     return {
         **copy.deepcopy(SELECTION_DEFAULTS),
         "upstream_base": DEFAULT_UPSTREAM_BASE, "upstream_identity_base": "",
-        "target_base": DEFAULT_TARGET_BASE, "target_identity_base": "",
+        "target_base": DEFAULT_TARGET_BASE, "target_identity_base": "", "target_key_prefix": "",
         "upstream_email": "", "target_email": "", **{key: "" for key in SECRETS},
         "upstream_auth_mode": "login", "target_auth_mode": "key",
         "interval_minutes": 30, "prefix": "upstream-", "rate_factor": 1.0, "group_ids": [],
@@ -194,9 +194,11 @@ class Service:
         had_target_identity_field = "target_identity_base" in values
         identity_base = values.get("upstream_identity_base", "")
         target_identity_base = values.get("target_identity_base", "")
+        target_key_prefix = values.get("target_key_prefix", "")
         migrated = {key: value for key, value in {**copy.deepcopy(SELECTION_DEFAULTS), **values,
                                                    "upstream_identity_base": identity_base if isinstance(identity_base, str) else "",
                                                    "target_identity_base": target_identity_base if isinstance(target_identity_base, str) else "",
+                                                   "target_key_prefix": target_key_prefix if isinstance(target_key_prefix, str) else "",
                                                    "disable_unavailable": False,
                                                    "account_concurrency": account_concurrency(values),
                                                    "providers_min_groups": values.get("providers_min_groups", DEFAULT_PROVIDERS_MIN_GROUPS),
@@ -380,11 +382,14 @@ class Service:
                 raise SyncError(f"{key} 必须为开关值")
         values["disable_unavailable"] = False  # Legacy clients cannot re-enable destructive cleanup.
         for key in SECRETS | {"upstream_base", "upstream_identity_base", "target_base", "target_identity_base",
-                              "upstream_email", "target_email", "prefix", "providers_path"}:
+                              "target_key_prefix", "upstream_email", "target_email", "prefix", "providers_path"}:
             if not isinstance(values[key], str):
                 raise SyncError("地址与凭据必须为文本")
         values["upstream_identity_base"] = values["upstream_identity_base"].strip()
         values["target_identity_base"] = values["target_identity_base"].strip()
+        values["target_key_prefix"] = values["target_key_prefix"].strip().lower()
+        if values["target_key_prefix"] and not re.fullmatch(r"[0-9a-f]{12}", values["target_key_prefix"]):
+            raise SyncError("原本地 Key 前缀必须为 12 位小写十六进制字符")
         if not isinstance(values["upstream_auth_mode"], str) or not isinstance(values["target_auth_mode"], str) or values["upstream_auth_mode"] not in {"login", "session"} or values["target_auth_mode"] not in {"key", "login", "session"}:
             raise SyncError("认证方式无效")
         values["rate_factor"] = amount(values["rate_factor"], "倍率系数")
@@ -411,6 +416,7 @@ class Service:
             values["upstream_base"], values["target_base"] = normalized.upstream_base, normalized.target_base
             values["upstream_identity_base"] = normalized.upstream_identity_base
             values["target_identity_base"] = normalized.target_identity_base
+            values["target_key_prefix"] = normalized.target_key_prefix
         else:
             values["upstream_base"], _ = normalize_base(values["upstream_base"], "UPSTREAM_BASE_URL")
             values["target_base"], _ = normalize_base(values["target_base"], "TARGET_BASE_URL")
@@ -503,12 +509,17 @@ class Service:
         target_identity_explicitly_changed = explicit_target_identity and (
             values["target_identity_base"] != old_target_alias
             or (bool(explicit_t_identity) and explicit_t_identity == new_target and old_target_identity != new_target))
+        old_target_key_prefix = previous.get("target_key_prefix", "")
+        key_prefix_explicitly_changed = "target_key_prefix" in patch and values["target_key_prefix"] != old_target_key_prefix
         if target_site_mode == "new_site":
             if target_identity_explicitly_changed and values["target_identity_base"]:
                 raise SyncError("切换到全新本地站点时不能同时指定原本地站点地址")
+            if key_prefix_explicitly_changed and values["target_key_prefix"]:
+                raise SyncError("切换到全新本地站点时不能同时指定原本地 Key 前缀")
             if old_target_alias and new_target == old_target_identity:
                 raise SyncError("切换到全新本地站点时，新地址不能与当前沿用的原本地站点身份相同")
             values["target_identity_base"] = ""
+            values["target_key_prefix"] = ""
         elif target_site_mode == "same_site":
             if explicit_target_identity and raw_explicit_target_identity == "" and old_target_alias:
                 raise SyncError("同时清空了原本地站点地址，如要切换到全新本地站点请选择「切换到全新的本地 Sub2API」")
@@ -519,6 +530,8 @@ class Service:
             values["target_identity_base"] = (
                 old_target_identity
                 if old_target_identity != new_target and self._has_target_history(previous) else "")
+        if target_identity_explicitly_changed and not key_prefix_explicitly_changed:
+            values["target_key_prefix"] = ""
         new_target_identity = values["target_identity_base"] or new_target
         target_identity_changed = old_target_identity != new_target_identity
 
@@ -546,6 +559,7 @@ class Service:
         config = self.config(values)
         values["upstream_identity_base"] = config.upstream_identity_base
         values["target_identity_base"] = config.target_identity_base
+        values["target_key_prefix"] = config.target_key_prefix
 
         old_effective = (old_identity, previous.get("upstream_email"), old_target_identity)
         new_effective = (values["upstream_identity_base"] or new_base, values["upstream_email"],
@@ -557,6 +571,8 @@ class Service:
                               and bool(values["upstream_identity_base"]))
         recovered_target_identity = (target_identity_changed and not target_base_changed and not email_changed
                                      and bool(values["target_identity_base"]) and target_site_mode != "new_site")
+        recovered_key_prefix = (bool(values["target_key_prefix"]) and values["target_key_prefix"] != old_target_key_prefix
+                                and target_site_mode != "new_site")
         target_site_switched = (target_identity_changed and not recovered_target_identity) or target_site_mode == "new_site"
         old_rules, new_rules = self._rules(previous), self._rules(values)
         session_sides = [side for side in ("upstream", "target") if any(
@@ -567,7 +583,7 @@ class Service:
         if site_mode == "new_site" and "upstream" not in session_sides:
             session_sides.append("upstream")
         requires_idle = (
-            target_site_switched or identity_changed
+            target_site_switched or identity_changed or recovered_key_prefix
             or any(self._busy_view(values, key) != self._busy_view(previous, key)
                    for key in values if key not in LIVE_SETTINGS))
         return {
@@ -579,6 +595,7 @@ class Service:
             "same_site_target_changed": same_site_target_changed,
             "recovered_identity": recovered_identity,
             "recovered_target_identity": recovered_target_identity,
+            "recovered_key_prefix": recovered_key_prefix,
             "old_rules": old_rules, "new_rules": new_rules,
             "session_sides": session_sides, "requires_idle": requires_idle,
         }
@@ -599,6 +616,7 @@ class Service:
         same_site_target_changed = prepared["same_site_target_changed"]
         recovered_identity = prepared["recovered_identity"]
         recovered_target_identity = prepared["recovered_target_identity"]
+        recovered_key_prefix = prepared["recovered_key_prefix"]
         old_rules = prepared["old_rules"]
         new_rules = prepared["new_rules"]
         session_sides = prepared["session_sides"]
@@ -635,9 +653,10 @@ class Service:
             self.store.put("quota_retry", None)
         for side in ("upstream", "target"):
             if any(previous.get(key) != values[key] for key in values
-                   if key.startswith(side + "_") and key != f"{side}_identity_base"):
+                   if key.startswith(side + "_") and key not in {f"{side}_identity_base", "target_key_prefix"}):
                 self.store.put("connection_" + side, None)
-        if values["sync_enabled"] and (same_site_domain_changed or recovered_identity or recovered_target_identity):
+        if values["sync_enabled"] and (same_site_domain_changed or recovered_identity
+                                       or recovered_target_identity or recovered_key_prefix):
             self.store.put("sync_schedule", {"next_run": time.time()})
         elif previous["interval_minutes"] != values["interval_minutes"] or (
                 not previous["sync_enabled"] and values["sync_enabled"]):
@@ -645,7 +664,7 @@ class Service:
         # Re-check immediately when a configured rule or its prerequisites change.
         prerequisites = previous.get("sync_accounts") != values["sync_accounts"]
         for key, rule in new_rules.items():
-            if (same_site_domain_changed or recovered_target_identity
+            if (same_site_domain_changed or recovered_target_identity or recovered_key_prefix
                     or prerequisites or old_rules.get(key) != rule):
                 self._schedule_stable_now(key, rule, time.time())
         self.store.put("config_revision", secrets.token_hex(8))
@@ -659,6 +678,8 @@ class Service:
             self.log("INFO", f"已恢复原上游站点身份：{values['upstream_identity_base']}")
         elif recovered_target_identity:
             self.log("INFO", f"已恢复原本地站点身份：{values['target_identity_base']}")
+        elif recovered_key_prefix:
+            self.log("INFO", f"已沿用上游历史 Key 前缀：{values['target_key_prefix']}")
         else:
             self.log("INFO", "连接与同步设置已保存")
 
@@ -993,13 +1014,20 @@ class Service:
                              row["matched_groups"], row["keys"], row["updated_at"]),
             reverse=True,
         )
+        report = self.store.get("report") or {}
+        foreign_key_prefixes = [
+            row for row in (report.get("foreign_key_prefixes") or [])
+            if isinstance(row, dict) and row.get("target_id") and row.get("target_id") != config.effective_target_id
+        ]
         return {
             "current": config.effective_target_identity_base,
-            "migrated": bool(config.target_identity_base),
-            "target_id": hashlib.sha256(config.target_identity_api.encode()).hexdigest()[:12],
+            "migrated": bool(config.target_identity_base or config.target_key_prefix),
+            "target_id": config.effective_target_id,
+            "key_prefix": config.target_key_prefix,
             "has_routes": self._state_has_routes(config.state_file),
             "has_keys": self._profile_key_count(current_state) > 0,
             "candidates": candidates,
+            "foreign_key_prefixes": foreign_key_prefixes,
         }
 
     def redact(self, message):

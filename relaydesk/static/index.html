@@ -226,6 +226,7 @@
                 <summary>原本地站点身份与地址迁移</summary>
                 <div id="target-identity-candidates" hidden></div>
                 <label class="field">原本地站点地址（同站换地址恢复）<input name="target_identity_base" type="url" placeholder="留空表示使用当前本地站点地址"><small>同站更换公网域名/内网 IP 时会自动保留，无需手动填写；仅在切换地址后无法复用历史 Key 时填写原地址恢复。</small></label>
+                <label class="field">原本地 Key 前缀（重装且忘记旧地址时使用）<input name="target_key_prefix" maxlength="12" pattern="[0-9a-fA-F]{12}" placeholder="留空表示按原本地站点地址自动计算"><small>仅当工作台重新部署、旧配置文件已丢失且上游存在其他 12 位前缀的历史 Key 时填写或一键沿用。</small></label>
               </details>
               <label class="field">认证方式<select name="target_auth_mode"><option value="key">管理员访问密钥</option><option value="login">管理员邮箱与密码</option><option value="session">导入管理员会话</option></select></label>
               <div data-auth="target:key">

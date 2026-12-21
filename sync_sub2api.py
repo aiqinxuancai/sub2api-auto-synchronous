@@ -349,6 +349,7 @@ class Config:
     rate_limit_retries: int = 2
     upstream_identity_base: str = ""
     target_identity_base: str = ""
+    target_key_prefix: str = ""
     upstream_api: str = field(init=False)
     target_api: str = field(init=False)
     upstream_identity_api: str = field(init=False)
@@ -369,6 +370,10 @@ class Config:
     @property
     def target_identity_api(self) -> str:
         return self._target_identity_api or self.target_api
+
+    @property
+    def effective_target_id(self) -> str:
+        return self.target_key_prefix or hashlib.sha256(self.target_identity_api.encode()).hexdigest()[:12]
 
     def __post_init__(self) -> None:
         self.upstream_base, self.upstream_api = normalize_base(
@@ -393,6 +398,15 @@ class Config:
             if self.target_identity_base == self.target_base:
                 self.target_identity_base = ""
                 self._target_identity_api = ""
+        if not isinstance(self.target_key_prefix, str):
+            raise SyncError("原本地 Key 前缀必须为文本")
+        self.target_key_prefix = self.target_key_prefix.strip().lower()
+        if self.target_key_prefix:
+            if not re.fullmatch(r"[0-9a-f]{12}", self.target_key_prefix):
+                raise SyncError("原本地 Key 前缀必须为 12 位小写十六进制字符")
+            derived_id = hashlib.sha256(self.target_identity_api.encode()).hexdigest()[:12]
+            if self.target_key_prefix == derived_id:
+                self.target_key_prefix = ""
         upstream_endpoints = {canonical_endpoint(self.upstream_api), canonical_endpoint(self.upstream_identity_api)}
         target_endpoints = {canonical_endpoint(self.target_api), canonical_endpoint(self.target_identity_api)}
         if upstream_endpoints & target_endpoints:
@@ -475,6 +489,7 @@ class Config:
             providers_min_groups=values.get("providers_min_groups", DEFAULT_PROVIDERS_MIN_GROUPS),
             disable_unavailable=values["disable_unavailable"], request_interval=values["request_interval"],
             upstream_identity_base=raw_identity, target_identity_base=raw_target_identity,
+            target_key_prefix=values.get("target_key_prefix", ""),
         )
 
     def has_target_auth(self) -> bool:
@@ -1500,7 +1515,7 @@ class Synchronizer:
         self._ordinary_marker = re.compile(r"\[sub2api-sync:" + re.escape(self.source_id) + r":(\d+)\]")
         self._preferred_marker = re.compile(
             r"\[sub2api-(lowcost|bestsource):" + re.escape(self.source_id) + r":([a-z0-9_-]+)\]")
-        self.target_id = hashlib.sha256(config.target_identity_api.encode()).hexdigest()[:12]
+        self.target_id = config.effective_target_id
         self.new_keys = 0
         self.reused_keys = 0
         self.surplus_deactivated = 0
@@ -1769,6 +1784,55 @@ class Synchronizer:
     def _key_is_owned(self, key: dict[str, Any], owned_ids: set[int]) -> bool:
         name = key.get("name") or ""
         return key.get("id") in owned_ids or name.startswith(f"sub2api-sync-{self.target_id}-g")
+
+    def _discover_foreign_key_prefixes(self, managed_groups: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+        """Detect tool-managed upstream Keys created under a different local target_id prefix."""
+        if not self.keys:
+            return []
+        pattern = re.compile(r"^sub2api-sync-([0-9a-f]{12})-g(\d+)$")
+        grouped: dict[str, dict[str, Any]] = {}
+        for item in self.keys:
+            match = pattern.match(item.get("name") or "")
+            if not match:
+                continue
+            prefix = match[1]
+            if prefix == self.target_id:
+                continue
+            bucket = grouped.setdefault(prefix, {"keys": 0, "matched_ids": set()})
+            bucket["keys"] += 1
+            gid = item.get("group_id")
+            if type(gid) is int and gid in managed_groups:
+                bucket["matched_ids"].add(gid)
+        if not grouped:
+            return []
+        scheme_hints: dict[str, str] = {}
+        for candidate_url in {self.config.target_base, self.config.effective_target_identity_base}:
+            if candidate_url.startswith("http://"):
+                flipped = "https://" + candidate_url[len("http://"):]
+            elif candidate_url.startswith("https://"):
+                flipped = "http://" + candidate_url[len("https://"):]
+            else:
+                continue
+            try:
+                norm_base, norm_api = normalize_base(flipped, "TARGET_IDENTITY_BASE_URL")
+            except SyncError:
+                continue
+            scheme_hints[hashlib.sha256(norm_api.encode()).hexdigest()[:12]] = norm_base
+        results = []
+        for prefix, bucket in grouped.items():
+            entry: dict[str, Any] = {
+                "target_id": prefix,
+                "keys": bucket["keys"],
+                "matched_groups": len(bucket["matched_ids"]),
+            }
+            if prefix in scheme_hints:
+                entry["suggested_identity_base"] = scheme_hints[prefix]
+            results.append(entry)
+        results.sort(
+            key=lambda row: (bool(row.get("suggested_identity_base")), row["matched_groups"], row["keys"], row["target_id"]),
+            reverse=True,
+        )
+        return results
 
     def _key_is_usable(self, key: dict[str, Any], group_id: int) -> bool:
         expires = parse_time(key.get("expires_at"))
@@ -2730,6 +2794,17 @@ class Synchronizer:
                 self._audit_bindings(local_groups, accounts, report)
             except SyncError as error:
                 report["errors"].append({"error": f"同步后的账号检查失败：{error}"})
+        if not self.config.dry_run and report["pending"] > 0 and self.keys is not None:
+            foreign_prefixes = self._discover_foreign_key_prefixes(managed_groups)
+            if foreign_prefixes:
+                report["foreign_key_prefixes"] = foreign_prefixes
+                top = foreign_prefixes[0]
+                hint = f"（与 {top['suggested_identity_base']} 一致）" if top.get("suggested_identity_base") else ""
+                LOG.warning(
+                    "上游存在 %d 个其他本地身份前缀 %s%s 的历史 Key（匹配 %d 个本地分组），当前本地身份前缀为 %s；"
+                    "若是同一本地 Sub2API 更换地址或重装工作台，请在工作台沿用原本地身份即可复用",
+                    top["keys"], top["target_id"], hint, top["matched_groups"], self.target_id,
+                )
         report["new_upstream_keys"] = self.new_keys
         report["reused_upstream_keys"] = self.reused_keys
         report["deactivated_surplus"] = self.surplus_deactivated
