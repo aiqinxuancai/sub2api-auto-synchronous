@@ -12,7 +12,7 @@ const requestKey = () => {
 };
 const state = { csrf: '', setup: false, ready: false, page: 'overview', overview: null,
   groups: [], users: [], jobs: [], logs: [], quota: null, receipts: [], summaries: [], selected: new Set(),
-  groupFilter: 'all', groupPage: 0, userPage: 0, settingsDirty: false, quotaDirty: false,
+  groupFilter: 'all', groupPage: 0, userPage: 0, settingsDirty: false, settingsRevision: 0, quotaDirty: false,
   watched: new Map(), knownJobs: new Map(), batchMode: 'paste', currentGroup: null,
   currentJob: null, batchKey: null, resetRule: null, polling: false, offline: false,
   jobHistory: new Map(), jobsExhausted: false, loadingJobs: false, openCandidates: new Set(),
@@ -195,7 +195,37 @@ function renderOverview() {
   if (report.warnings?.length) messages.push(...report.warnings.filter(warning => !report.pending || !/API_KEY_(CREATE_RATE_LIMITED|COUNT_EXCEEDED)/.test(String(warning?.warning || warning))).map(warningText));
   $('#sync-notice').hidden = messages.length === 0;
   $('#sync-notice').textContent = [...new Set(messages)].join(' ');
+  renderUpstreamIdentity(); renderDomainSwitch();
   renderStable(); renderRunning(); renderActivity(); renderCountdown();
+}
+function identityCounts(candidate) {
+  return `${number(candidate.groups, 0)} 个普通分组 · ${number(candidate.stable_groups, 0)} 个优选分组`;
+}
+function renderUpstreamIdentity() {
+  const identity = state.overview.upstream_identity;
+  const candidates = identity?.candidates || [], candidate = candidates[0];
+  const notice = $('#identity-notice'), details = $('#upstream-identity-details');
+  const showNotice = !identity?.has_routes && Boolean(candidate);
+  if (showNotice && notice.hidden) details.open = true;
+  notice.hidden = !showNotice;
+  if (showNotice) {
+    $('#identity-notice-site').textContent = `找到原站点身份 ${candidate.identity_base}`;
+    $('#identity-notice-counts').textContent = identityCounts(candidate);
+    $('#identity-adopt').dataset.identityBase = candidate.identity_base;
+  }
+
+  const list = $('#upstream-identity-candidates'), listKey = JSON.stringify(candidates);
+  if (list.dataset.candidates === listKey) return;
+  list.dataset.candidates = listKey;
+  list.hidden = !candidates.length;
+  list.replaceChildren(...candidates.map(entry => {
+    const row = el('div', 'identity-candidate'), copy = el('div');
+    copy.append(el('strong', '', entry.identity_base), el('p', 'muted', identityCounts(entry)));
+    const button = el('button', 'button small', '立即沿用');
+    button.type = 'button'; button.dataset.identityBase = entry.identity_base;
+    row.append(copy, button);
+    return row;
+  }));
 }
 const scoreMetrics = { price: '价格', rating: '评分', popularity: '人气', cache: '缓存', latency: '延迟', success: '成功率' };
 const platformNames = { openai: 'OpenAI', deepseek: 'DeepSeek', zhipu: '智谱', kimi: 'Kimi', anthropic: 'Anthropic', grok: 'Grok', gemini: 'Gemini' };
@@ -493,21 +523,26 @@ const ruleFields = {
 const weightFields = [['price', '价格倍率', '适用倍率越低越好，以候选中最便宜者为满分'], ['rating', '用户评分', '大厅星级，5 星为满分'],
   ['popularity', '评价数 / 人气', '近 1 小时使用占比，按对数与候选中最高者比较'], ['cache', '缓存命中率', '50% 为 0 分，100% 为满分'],
   ['latency', '首字延迟', '以候选中最快者为满分'], ['success', '成功率', '近 1 小时，80% 为 0 分，100% 为满分']];
+const settingsFields = () => $$('[name]:not([data-site-mode])', $('#settings-form'));
 function renderSettings() {
-  const form = $('#settings-form'), config = state.overview.config;
+  const fields = settingsFields(), config = state.overview.config;
   // A page newer than the running backend shows blank fields; say so instead of letting a save fail later.
-  const missing = $$('[name]', form).filter(control => control.type !== 'password' && config[control.name] === undefined);
+  const missing = fields.filter(control => control.type !== 'password' && config[control.name] === undefined);
   $('#settings-version-notice').hidden = !missing.length && ['stable_groups', 'sync_platform_limits', 'price_sync_platforms'].every(key => config[key] !== undefined);
-  for (const control of $$('[name]', form)) {
+  for (const control of fields) {
     if (control.type === 'checkbox') control.checked = config[control.name];
     else if (control.type === 'password') {
       control.value = ''; control.placeholder = config.secrets_set[control.name] ? '已保存 · 留空保持原值' : '请输入';
     } else control.value = Array.isArray(config[control.name]) ? config[control.name].join(', ') : config[control.name] ?? '';
   }
+  const note = $('#upstream-identity-note');
+  note.hidden = !config.upstream_identity_base;
+  note.textContent = config.upstream_identity_base ? `当前沿用原站点身份：${config.upstream_identity_base}（原有分组与成员绑定已保持）` : '';
   renderPlatformLimits(config.sync_platform_limits || {});
   renderPricePlatforms(config.price_sync_platforms || []);
   $('#stable-rules').replaceChildren(...(config.stable_groups || []).map(rule => ruleCard(rule)));
-  setSettingsDirty(false); renderAuthModes(); renderRuleState();
+  $('[data-site-mode][value="same_site"]').checked = true;
+  setSettingsDirty(false); renderAuthModes(); renderRuleState(); renderDomainSwitch();
   for (const side of ['upstream', 'target']) {
     const result = state.overview.connections[side];
     $('#test-' + side + '-result').textContent = result ? result.message + (result.latency_ms ? ` · ${number(result.latency_ms / 1000, 2)} s` : '') : '保存的凭据不会回显';
@@ -655,6 +690,7 @@ function renderRuleState() {
 $('#settings-form').addEventListener('invalid', event => {
   const card = event.target.closest('.stable-rule');
   if (card && !card.classList.contains('open')) setRuleOpen(card, true);
+  if (event.target.name === 'upstream_identity_base') $('#upstream-identity-details').open = true;
 }, true);
 function stableDialogChoices() {
   const form = $('#stable-form'), strategy = $('[name="stable-strategy"]:checked', form).value;
@@ -699,10 +735,19 @@ function renderAuthModes() {
     node.hidden = $(`[name="${side}_auth_mode"]`).value !== mode;
   });
 }
+function renderDomainSwitch() {
+  const { config, upstream_identity: identity, stable_groups: stableGroups } = state.overview;
+  const base = name => $(`[name="${name}"]`).value.replace(/\/+$/, '').replace(/\/api\/v1$/, '');
+  const hasHistory = config.upstream_identity_base || identity?.has_routes || state.groups.length ||
+    stableGroups?.some(entry => entry.status?.local_group_id);
+  const options = $('#upstream-domain-switch');
+  options.hidden = !state.settingsDirty || !hasHistory || base('upstream_base') === config.upstream_base ||
+    $('[name="upstream_email"]').value !== config.upstream_email || base('target_base') !== config.target_base;
+}
 function settingsDraft(side) {
   const result = {};
-  for (const control of $$('[name]', $('#settings-form'))) {
-    if (side && !control.name.startsWith(side + '_')) continue;
+  for (const control of settingsFields()) {
+    if (side && (!control.name.startsWith(side + '_') || control.name === 'upstream_identity_base')) continue;
     if (control.type === 'checkbox') result[control.name] = control.checked;
     else if (numericSettings.has(control.name)) result[control.name] = Number(control.value);
     else if (control.name === 'group_ids') {
@@ -713,6 +758,12 @@ function settingsDraft(side) {
   if (!side) {
     result.sync_platform_limits = platformLimitsDraft(); result.stable_groups = rulesDraft();
     result.price_sync_platforms = $$('[data-price-platform]').filter(check => check.checked).map(check => check.dataset.pricePlatform);
+    if (!$('#upstream-domain-switch').hidden) {
+      const mode = $('[data-site-mode]:checked').value;
+      const identityChanged = result.upstream_identity_base.trim() !== (state.overview.config.upstream_identity_base || '');
+      if (!identityChanged || mode === 'new_site') result.upstream_site_mode = mode;
+      if (!identityChanged) delete result.upstream_identity_base;
+    }
   }
   return result;
 }
@@ -723,28 +774,62 @@ function setSettingsDirty(dirty) {
   $('#settings-discard').disabled = !dirty;
   $('#nav-settings-dirty').hidden = !dirty;
 }
-$('#settings-form').addEventListener('input', () => { setSettingsDirty(true); renderAuthModes(); renderRuleState(); });
+$('#settings-form').addEventListener('input', () => { state.settingsRevision++; setSettingsDirty(true); renderAuthModes(); renderRuleState(); renderDomainSwitch(); });
 $('#settings-discard').onclick = () => { renderSettings(); toast('已恢复为上次保存的配置'); };
 $$('[data-section]').forEach(link => link.addEventListener('click', event => {
   event.preventDefault(); $(link.getAttribute('href')).scrollIntoView({ behavior: 'smooth', block: 'start' });
 }));
-$('#settings-form').addEventListener('submit', event => {
-  event.preventDefault(); action(async () => {
-    const previousTarget = state.overview.config.target_base;
-    state.overview.config = await api('/config', { method: 'PUT', body: settingsDraft() });
-    state.overview = await api('/overview'); renderSettings(); renderOverview();
-    const [groups, users, quota] = await Promise.all([api('/groups'), api('/users'), api('/quota')]);
-    state.groups = groups.items; state.users = users.items; state.quota = quota.rule;
-    const targetChanged = previousTarget !== state.overview.config.target_base;
+async function saveSettings(patch, message, { identityOnly = false } = {}) {
+  const previousTarget = state.overview.config.target_base;
+  const startRevision = state.settingsRevision;
+  const saved = await api('/config', { method: 'PUT', body: patch });
+  state.overview.config = saved;
+  const preserveDraft = identityOnly && state.settingsRevision !== startRevision;
+  if (!preserveDraft) renderSettings();
+  else renderUpstreamIdentity();
+  try {
+    const [overview, groups, users, quota] = await Promise.all([api('/overview'), api('/groups'), api('/users'), api('/quota')]);
+    Object.assign(state, { overview, groups: groups.items, users: users.items, quota: quota.rule });
+    const targetChanged = previousTarget !== overview.config.target_base;
     if (targetChanged) state.selected = new Set(state.quota.user_ids);
-    renderGroups(); renderUsers(users.updated); if (targetChanged || !state.quotaDirty) renderQuota(); toast('连接与同步设置已保存');
-  }, $('button[form="settings-form"]'));
+    if (!state.settingsDirty && (!identityOnly || state.settingsRevision === startRevision)) renderSettings();
+    renderOverview(); renderGroups(); renderUsers(users.updated);
+    if (targetChanged || !state.quotaDirty) renderQuota();
+    toast(message);
+  } catch (error) {
+    toast(`配置已保存，但刷新工作台失败：${error.message}`, true);
+  }
+}
+$('#settings-form').addEventListener('submit', event => {
+  event.preventDefault();
+  action(() => saveSettings(settingsDraft(), '连接与同步设置已保存'), $('button[form="settings-form"]'));
 });
+function adoptUpstreamIdentity(event) {
+  const button = event.target.closest('button[data-identity-base]');
+  if (!button) return;
+  if (state.settingsDirty) {
+    toast('连接配置有未保存的更改，请先保存或放弃更改后再沿用原站点身份', true);
+    return;
+  }
+  const { config } = state.overview;
+  action(() => saveSettings({
+    upstream_identity_base: button.dataset.identityBase,
+    expected_config: { upstream_base: config.upstream_base, upstream_email: config.upstream_email, target_base: config.target_base },
+  }, '已沿用原站点身份', { identityOnly: true }), button);
+}
+$('#identity-adopt').onclick = adoptUpstreamIdentity;
+$('#upstream-identity-candidates').onclick = adoptUpstreamIdentity;
 $$('[data-test]').forEach(button => button.onclick = () => action(async () => {
-  const side = button.dataset.test; $('#test-' + side + '-result').textContent = '正在验证凭据与接口权限…';
-  await runJob('/jobs/connect', { side, settings: settingsDraft(side) }, job => {
-    $('#test-' + side + '-result').textContent = job.result?.message ? `${job.result.message} · ${number(job.result.latency_ms / 1000, 2)} s` : job.error || '测试未完成';
-  });
+  const side = button.dataset.test, status = $('#test-' + side + '-result');
+  status.textContent = '正在验证凭据与接口权限…';
+  try {
+    await runJob('/jobs/connect', { side, settings: settingsDraft(side) }, job => {
+      status.textContent = job.result?.message ? `${job.result.message} · ${number(job.result.latency_ms / 1000, 2)} s` : job.error || '测试未完成';
+    });
+  } catch (error) {
+    status.textContent = error.message || '测试未完成';
+    throw error;
+  }
 }, button));
 
 async function runJob(path, body = {}, onDone) {
@@ -950,7 +1035,19 @@ function summary(job) {
   if (job.kind === 'connect') return result.message;
   if (job.kind === 'best_source') return result.pending ? '候选渠道等待上游 Key' : result.status === 'active' ? `${result.source_name} · 默认排序 #${result.provider_rank} · ${number(result.source_rate)} 倍 · ${result.decision === 'retained' ? '保持当前渠道' : '已更新渠道'}` : reasons[result.reason] || '检测完成';
   if (job.kind === 'low_cost') return result.pending ? '候选渠道等待上游 Key' : result.status === 'active' ? `${result.source_name} · ${result.score != null ? `${number(result.score, 1)} 分 · ` : ''}${number(result.source_rate)} 倍 · ${result.decision === 'retained' ? '保持当前渠道' : result.switch_reason === 'rank_dropped' ? '评分排名下降，已更换渠道' : '已更新渠道'}` : reasons[result.reason] || '检测完成';
-  if (['sync', 'preview'].includes(job.kind)) return `${result.usable_groups} 个可用分组 · ${result.usable_models} 个模型绑定${result.reused_keys ? ` · 复用 ${result.reused_keys} 个上游 Key` : ''}${result.deactivated_surplus ? ` · 停用 ${result.deactivated_surplus} 个溢出分组` : ''}${result.pending ? ` · ${result.pending} 组待同步` : ''}${result.concurrency_fixed ? ` · 修正 ${result.concurrency_fixed} 个账号并发` : ''}${result.pricing_updated ? ` · 更新 ${result.pricing_updated} 个分组价格` : ''}${result.billing_refreshed ? ` · 更新保留分组计费 ${result.billing_refreshed} 组` : ''}${result.models_added ? ` · 保留分组新增 ${result.models_added} 个模型` : ''}`;
+  if (['sync', 'preview'].includes(job.kind)) {
+    return [
+      `${result.usable_groups} 个可用分组`, `${result.usable_models} 个模型绑定`,
+      result.reused_keys && `复用 ${result.reused_keys} 个上游 Key`,
+      result.deactivated_surplus && `停用 ${result.deactivated_surplus} 个溢出分组`,
+      result.pending && `${result.pending} 组待同步`,
+      result.concurrency_fixed && `修正 ${result.concurrency_fixed} 个账号并发`,
+      result.pricing_updated && `更新 ${result.pricing_updated} 个分组价格`,
+      result.billing_refreshed && `更新保留分组计费 ${result.billing_refreshed} 组`,
+      result.models_added && `保留分组新增 ${result.models_added} 个模型`,
+      result.endpoints_updated && `更新 ${result.endpoints_updated} 个账号上游地址`,
+    ].filter(Boolean).join(' · ');
+  }
   if (job.kind === 'refresh_users') return `已读取 ${result.count} 位成员`;
   if (job.kind === 'batch_users') return `创建 ${result.created.length} 位 · 跳过 ${result.skipped.length} 位${result.failed ? ` · 失败 ${result.failed} 位` : ''}`;
   if (job.kind === 'quota_reset') return `已重置 ${result.succeeded.length} 位 · $${number(result.amount)}${result.failed ? ` · ${result.failed} 位待处理` : ''}${result.usage && result.usage.missing < result.usage.users ? ` · 本期消费 ${money(result.usage.cost)}` : ''}`;

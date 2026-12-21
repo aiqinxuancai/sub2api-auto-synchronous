@@ -2,6 +2,7 @@
 
 import copy
 import json
+import shutil
 import tempfile
 import threading
 import time
@@ -20,7 +21,7 @@ from relaydesk.low_cost import LowCostSelector
 from relaydesk.rules import new_rule
 from relaydesk.scoring import DEFAULT_WEIGHTS
 from relaydesk.web import create_app
-from sync_sub2api import SyncError, Synchronizer, progress, progress_request
+from sync_sub2api import State, SyncError, Synchronizer, progress, progress_request
 from test_sync import DECLARED, FakeSites
 
 
@@ -53,7 +54,7 @@ class WebSites(FakeSites):
 
     def handle(self, method, raw_path, headers, body):
         parsed = urlsplit(raw_path)
-        path, query = parsed.path, parse_qs(parsed.query)
+        path, query = self.canonical_path(parsed.path), parse_qs(parsed.query)
         if path == "/up/api/v1/auth/login" and body.get("password") != "test-password":
             return 401, None
         if path == "/down/api/v1/admin/dashboard/models":
@@ -107,10 +108,8 @@ class LocalSites:
                 body = json.loads(self.rfile.read(length)) if length else None
                 status, data = fake.handle(self.command, self.path, self.headers, body)
                 envelope = {"code": 0 if status == 200 else status, "message": "result", "data": data}
-                if status == 429 and fake.hourly_key_limit:
-                    envelope["reason"] = "API_KEY_CREATE_RATE_LIMITED"
-                if status == 403 and fake.key_count_limit and urlsplit(self.path).path == "/up/api/v1/keys":
-                    envelope["reason"] = "API_KEY_COUNT_EXCEEDED"
+                if reason := fake.error_reason(status, self.path):
+                    envelope["reason"] = reason
                 raw = json.dumps(envelope).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -275,6 +274,297 @@ class WebTests(unittest.TestCase):
         self.assertEqual(len([group for group in groups if group["status"] == "excluded"]), 2)
         self.job("/jobs/sync")
         self.assertEqual(len(self.sites.fake.keys), 1)
+
+    def test_same_site_domain_hops_keep_all_routes_bindings_and_rotated_session(self):
+        self.rules(new_rule("low_cost", "openai", enabled=True), new_rule("best_source", "openai", enabled=True))
+        first = self.job("/jobs/sync")
+        self.assertEqual(first["status"], "success", first)
+        fake = self.sites.fake
+        self.assertEqual((len(fake.local_groups), len(fake.accounts), len(fake.keys)), (4, 3, 1))
+        fake.users[1]["allowed_groups"] = [group["id"] for group in fake.local_groups]
+        bindings = copy.deepcopy(fake.users[1]["allowed_groups"])
+        original = self.service.config()
+        first_identity = self.client.get("/api/overview").json()["upstream_identity"]
+        initial_state = State(original)
+        session = initial_state.data["sessions"]["upstream"]
+        session.pop("identity_api")  # A session persisted by the version before domain migration.
+        session["access_token"] = "expired"
+        initial_state.save()
+        initial_groups, initial_accounts, initial_keys = copy.deepcopy((fake.local_groups, fake.accounts, fake.keys))
+        for path, mode in (("/up-v2", "same_site"), ("/up-v3", None), ("/up", "same_site")):
+            with self.subTest(path=path):
+                base = self.sites.base + path
+                patch_values = {"upstream_base": base}
+                if mode is not None:
+                    patch_values["upstream_site_mode"] = mode
+                before = self.client.get("/api/overview").json()
+                before_groups = self.client.get("/api/groups").json()
+                response = self.client.put("/api/config", json=patch_values, headers=self.headers)
+                self.assertEqual(response.status_code, 200, response.text)
+                after = self.client.get("/api/overview").json()
+                self.assertEqual(after["report"], before["report"])
+                self.assertEqual([entry["status"] for entry in after["stable_groups"]],
+                                 [entry["status"] for entry in before["stable_groups"]])
+                self.assertEqual(self.client.get("/api/groups").json(), before_groups)
+                self.assertEqual(after["upstream_identity"], {**first_identity, "migrated": path != "/up"})
+                config = self.service.config()
+                self.assertEqual(config.state_file, original.state_file)
+                self.assertEqual(config.upstream_identity_base, "" if path == "/up" else original.upstream_base)
+                fake.requests.clear()
+
+                synced = self.job("/jobs/sync")
+
+                self.assertEqual(synced["status"], "success", synced)
+                self.assertEqual(synced["result"]["endpoints_updated"], 3)
+                self.assertEqual(fake.local_groups, initial_groups)
+                self.assertEqual(fake.accounts, [{**account, "credentials": {**account["credentials"], "base_url": base}}
+                                                 for account in initial_accounts])
+                self.assertEqual(fake.keys, initial_keys)
+                self.assertEqual(fake.users[1]["allowed_groups"], bindings)
+                self.assertEqual(fake.user_mutations, [])
+                self.assertTrue(any(request_path == path + "/api/v2/public/providers" for _, request_path, _ in fake.requests))
+                self.assertFalse(any(method == "POST" and request_path.endswith(("/keys", "/groups", "/accounts"))
+                                     for method, request_path, _ in fake.mutations()))
+                session = State(config).data["sessions"]["upstream"]
+                self.assertEqual(session["api_url"], self.sites.base + "/up-v2/api/v1")
+                self.assertEqual(session["identity_api"], original.upstream_api)
+                self.assertEqual(session["refresh_token"], "rotated-refresh")
+                self.assertEqual((fake.logins, fake.refreshes), (1, 1))
+
+    def test_replacing_imported_session_tokens_clears_only_that_cached_session(self):
+        self.assertEqual(self.job("/jobs/sync")["status"], "success")
+        original = self.service.config()
+        values = self.service.store.get("config")
+        values.update(upstream_auth_mode="session", upstream_access_token="original-import-access",
+                      upstream_refresh_token="original-import-refresh")
+        self.service.store.put("config", values)
+        state = State(original)
+        state.data["sessions"]["upstream"].pop("config_token_digest", None)  # Legacy session.
+        target_session = {"api_url": original.target_api, "email": "", "access_token": "old-target-access"}
+        state.data["sessions"]["target"] = target_session
+        state.save()
+        fake = self.sites.fake
+        account_ids = [account["id"] for account in fake.accounts]
+        updated = self.client.put("/api/config", headers=self.headers, json={
+            "upstream_base": self.sites.base + "/up-v2", "upstream_site_mode": "same_site",
+            "upstream_access_token": "replacement-access", "upstream_refresh_token": "replacement-refresh",
+        })
+        self.assertEqual(updated.status_code, 200, updated.text)
+        config = self.service.config()
+        self.assertEqual(config.state_file, original.state_file)
+        self.assertEqual(State(config).data["sessions"], {"target": target_session})
+        auth_requests = []
+        handle = fake.handle
+
+        def replacement_session(method, path, headers, body):
+            if path.startswith("/up-v2/"):
+                if path.endswith("/auth/refresh"):
+                    auth_requests.append(body["refresh_token"])
+                    if body["refresh_token"] == "replacement-refresh":
+                        return 200, {"access_token": "up-token", "refresh_token": "replacement-rotated"}
+                    return 401, None
+                auth_requests.append(headers.get("Authorization"))
+            return handle(method, path, headers, body)
+
+        with patch.object(fake, "handle", side_effect=replacement_session):
+            synced = self.job("/jobs/sync")
+        self.assertEqual(synced["status"], "success", synced)
+        self.assertEqual(auth_requests[:3], ["Bearer replacement-access", "replacement-refresh", "Bearer up-token"])
+        self.assertEqual(synced["result"]["endpoints_updated"], len(account_ids))
+        self.assertEqual([account["id"] for account in fake.accounts], account_ids)
+        self.assertEqual(fake.logins, 1)
+        renewed = State(config).data["sessions"]["upstream"]
+        self.assertEqual(renewed["refresh_token"], "replacement-rotated")
+
+        updated = self.client.put("/api/config", headers=self.headers, json={"target_refresh_token": "new-target-refresh"})
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(State(config).data["sessions"], {"upstream": renewed})
+
+    def test_site_mode_rejects_conflicting_identity_and_same_base_new_site_clears_it(self):
+        original = self.service.config()
+        changed_base = self.sites.base + "/up-v2"
+        initial = self.service.public_config()
+        for mode, message in (("new_site", "不能同时指定原站点地址"),
+                              ("same_site", "同时修改了原站点地址")):
+            with self.subTest(mode=mode):
+                response = self.client.put("/api/config", headers=self.headers, json={
+                    "upstream_base": changed_base, "upstream_site_mode": mode,
+                    "upstream_identity_base": self.sites.base + "/up-v3",
+                })
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertIn(message, response.json()["error"])
+                self.assertEqual(self.service.public_config(), initial)
+        saved = self.client.put("/api/config", headers=self.headers,
+                                json={"upstream_base": changed_base, "upstream_site_mode": "same_site"})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["upstream_identity_base"], original.upstream_base)
+        fresh = self.client.put("/api/config", headers=self.headers, json={"upstream_site_mode": "new_site"})
+        self.assertEqual(fresh.status_code, 200, fresh.text)
+        self.assertEqual(fresh.json()["upstream_identity_base"], "")
+        self.assertEqual(fresh.json()["upstream_base"], changed_base)
+        self.assertNotEqual(self.service.config().state_file, original.state_file)
+
+    def test_equivalent_target_authority_cannot_be_used_as_upstream_identity(self):
+        self.service.save_config({"upstream_base": "https://source.example", "target_base": "https://target.example"})
+        response = self.client.put("/api/config", headers=self.headers,
+                                   json={"upstream_identity_base": "https://TARGET.example:443"})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("上游与目标站点不能相同", response.json()["error"])
+        config = self.service.config()
+        for name, upstream in (("upstream-alias", "https://SOURCE.example:443/api/v1"),
+                               ("target-alias", "https://TARGET.example:443/api/v1")):
+            path = self.service.directory / "profiles" / name / "state.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({
+                "version": 1, "identity": {"upstream_api": upstream, "upstream_email": config.upstream_email,
+                                          "target_api": config.target_api},
+                "groups": {"7": {"local_group_id": 1}}, "sessions": {},
+            }), encoding="utf-8")
+        overview = self.client.get("/api/overview")
+        self.assertEqual(overview.status_code, 200, overview.text)
+        self.assertEqual(overview.json()["upstream_identity"]["candidates"], [])
+        self.service.save_config({"upstream_identity_base": "https://previous.example"})
+        result = self.client.put("/api/config", headers=self.headers,
+                                 json={"target_base": "https://PREVIOUS.example:443"})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["upstream_identity_base"], "")
+
+    def test_malformed_legacy_upstream_does_not_break_startup_or_overview(self):
+        settings = self.service.store.get("config")
+        settings.pop("upstream_identity_base")
+        recent, _ = self.service.store.create_job("low_cost", {})
+        self.service.store.set_job(recent, "failed", error="POST /admin/groups: HTTP 409 GROUP_EXISTS")
+        for malformed in (None, "invalid", "http://[broken"):
+            with self.subTest(upstream=malformed):
+                self.service.store.put("config", {**settings, "upstream_base": malformed})
+                with TestClient(create_app(directory=self.service.directory, start_scheduler=False),
+                                cookies=self.client.cookies) as client:
+                    overview = client.get("/api/overview")
+                    self.assertEqual(overview.status_code, 200, overview.text)
+                    self.assertEqual(overview.json()["upstream_identity"], {
+                        "current": "", "source_id": "", "migrated": False, "has_routes": False, "candidates": [],
+                    })
+                    repaired = client.put("/api/config", headers=self.headers,
+                                          json={"upstream_base": self.sites.base + "/up"})
+                    self.assertEqual(repaired.status_code, 200, repaired.text)
+
+    def test_conflicting_profile_can_adopt_detected_identity_and_recover_all_routes(self):
+        low = new_rule("low_cost", "openai", enabled=True)
+        best = new_rule("best_source", "openai", enabled=True)
+        self.rules(low, best)
+        self.assertEqual(self.job("/jobs/sync")["status"], "success")
+        fake = self.sites.fake
+        previous_groups, previous_accounts, previous_keys = copy.deepcopy((fake.local_groups, fake.accounts, fake.keys))
+        original = self.service.config()
+        source_id = self.client.get("/api/overview").json()["upstream_identity"]["source_id"]
+        self.rules({**low, "enabled": False})  # Low-cost stays paused and best-source is removed.
+        base = self.sites.base + "/up-v2"
+        saved = self.client.put("/api/config", json={"upstream_base": base, "upstream_site_mode": "new_site"},
+                                headers=self.headers)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertNotEqual(self.service.config().state_file, original.state_file)
+        broken = self.job("/jobs/sync")
+        self.assertEqual(broken["status"], "partial", broken)
+        error = broken["result"]["errors"][0]["error"]
+        self.assertIn("POST /admin/groups: HTTP 409 GROUP_EXISTS", error)
+        self.assertIn("沿用原站点身份", error)
+        self.assertEqual((fake.local_groups, fake.accounts, fake.keys), (previous_groups, previous_accounts, previous_keys))
+        identity = self.client.get("/api/overview").json()["upstream_identity"]
+        self.assertFalse(identity["has_routes"])
+        candidate, = identity["candidates"]
+        self.assertEqual({key: candidate[key] for key in ("identity_base", "source_id", "groups", "stable_groups")},
+                         {"identity_base": original.upstream_base, "source_id": source_id, "groups": 1, "stable_groups": 2})
+
+        response = self.client.put("/api/config", json={"upstream_identity_base": candidate["identity_base"]},
+                                   headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        current = self.client.get("/api/overview").json()["upstream_identity"]
+        self.assertEqual((current["source_id"], current["has_routes"], current["candidates"]), (source_id, True, []))
+        self.assertEqual(self.service.config().state_file, original.state_file)
+        paused = self.job("/jobs/low-cost")
+        self.assertEqual(paused["result"]["decision"], "paused")
+        self.assertEqual(fake.accounts, previous_accounts)
+
+        recovered = self.job("/jobs/sync")
+
+        self.assertEqual(recovered["status"], "success", recovered)
+        self.assertEqual((recovered["result"]["endpoints_updated"], recovered["result"]["stable"]), (3, {}))
+        self.assertEqual(fake.local_groups, previous_groups)
+        self.assertEqual(fake.keys, previous_keys)
+        self.assertEqual(fake.accounts, [{**account, "credentials": {**account["credentials"], "base_url": base}}
+                                         for account in previous_accounts])
+
+    def test_manual_identity_recovery_reuses_masked_keys_from_markers_after_profiles_are_deleted(self):
+        self.rules(new_rule("low_cost", "openai", enabled=True), new_rule("best_source", "openai", enabled=True))
+        self.assertEqual(self.job("/jobs/sync")["status"], "success")
+        self.rules()
+        fake = self.sites.fake
+        original = self.service.config()
+        mappings = copy.deepcopy(State(original).data)
+        group_count = len(fake.local_groups)
+        accounts = copy.deepcopy(fake.accounts)
+        keys = copy.deepcopy(fake.keys)
+        shutil.rmtree(self.service.directory / "profiles")
+        base = self.sites.base + "/up-v2"
+        saved = self.client.put("/api/config", json={"upstream_base": base, "upstream_site_mode": "new_site"},
+                                headers=self.headers)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(self.client.get("/api/overview").json()["upstream_identity"]["candidates"], [])
+        self.assertEqual(self.client.put("/api/config", json={"upstream_identity_base": original.upstream_base},
+                                         headers=self.headers).status_code, 200)
+        self.assertEqual(self.service.config().state_file, original.state_file)
+        fake.healthy_group_ids.clear()  # Every route is preserved and must use the read-only key fallback.
+        handle = fake.handle
+
+        def mask_keys(method, path, headers, body):
+            status, result = handle(method, path, headers, body)
+            if method == "GET" and urlsplit(path).path == "/up-v2/api/v1/keys":
+                for key in result["items"]:
+                    key["key"] = "sk-***"
+            return status, result
+
+        fake.requests.clear()
+        with patch.object(fake, "handle", side_effect=mask_keys):
+            recovered = self.job("/jobs/sync")
+
+        self.assertEqual(recovered["status"], "success", recovered)
+        self.assertEqual((recovered["result"]["endpoints_updated"], recovered["result"]["warnings"]), (3, []))
+        self.assertEqual(len(fake.local_groups), group_count)
+        self.assertEqual(fake.accounts, [{**account, "credentials": {**account["credentials"], "base_url": base}}
+                                         for account in accounts])
+        self.assertEqual(fake.keys, keys)
+        self.assertFalse(any(path.startswith("/up-v2/") for _, path, _ in fake.mutations()))
+        self.assertTrue(any(method == "GET" and path == f"/up-v2/api/v1/keys/{keys[0]['id']}"
+                            for method, path, _ in fake.requests))
+        state = State(self.service.config()).data
+        self.assertEqual(state["groups"]["7"]["upstream_key_id"], mappings["groups"]["7"]["upstream_key_id"])
+        self.assertEqual(state["groups"]["7"]["key_digest"], mappings["groups"]["7"]["key_digest"])
+        for strategy in ("low_cost:openai", "best_source:openai"):
+            with self.subTest(strategy=strategy):
+                for field in ("keys", "key_digest", "upstream_id", "local_group_id", "local_account_id"):
+                    self.assertEqual(state[strategy][field], mappings[strategy][field], field)
+
+    def test_removed_preferred_route_remains_discoverable_after_manual_identity_recovery(self):
+        self.rules(new_rule("best_source", "openai", enabled=True))
+        preferred = self.job("/jobs/best-source")
+        self.assertEqual(preferred["status"], "success", preferred)
+        self.rules()
+        original = self.service.config()
+        shutil.rmtree(self.service.directory / "profiles")
+        base = self.sites.base + "/up-v2"
+        self.service.save_config({"upstream_base": base, "upstream_identity_base": original.upstream_base})
+        fake = self.sites.fake
+        fake.healthy_group_ids.clear()
+
+        recovered = self.job("/jobs/sync")
+
+        self.assertEqual(recovered["status"], "success", recovered)
+        self.assertEqual(recovered["result"]["endpoints_updated"], 1)
+        self.assertEqual(State(self.service.config()).data["groups"], {})
+        self.assertTrue(self.client.get("/api/overview").json()["upstream_identity"]["has_routes"])
+        self.assertEqual(len(fake.accounts), 1)
+        self.assertEqual(fake.accounts[0]["id"], preferred["result"]["local_account_id"])
+        self.assertEqual(fake.accounts[0]["credentials"]["base_url"], base)
 
     def test_legacy_disable_setting_is_ignored_on_save_and_startup(self):
         self.service.save_config({"disable_unavailable": True})
@@ -1149,6 +1439,240 @@ class WebTests(unittest.TestCase):
         self.assertEqual((job["result"]["pending"], job["result"]["upstream_id"]), (0, 9))
         self.assertEqual(next(key["group_id"] for key in self.sites.fake.keys if key["id"] == key7_id), 7)
         self.assertEqual(next(key["group_id"] for key in self.sites.fake.keys if key["id"] == key8_id), 9)
+
+    def test_upgrade_without_failed_group_conflict_keeps_independent_site(self):
+        self.assertEqual(self.job("/jobs/sync")["status"], "success")
+        original = self.service.config()
+        values = self.service.store.get("config")
+        values.pop("upstream_identity_base")
+        values["upstream_base"] = "https://independent.example"
+        self.service.store.put("config", values)
+        for status, error in (("failed", "连接失败"), ("partial", "GROUP_EXISTS")):
+            job_id, _ = self.service.store.create_job("sync", {})
+            self.service.store.set_job(job_id, status, error=error)
+
+        with TestClient(create_app(directory=self.service.directory, start_scheduler=False),
+                        cookies=self.client.cookies) as client:
+            overview = client.get("/api/overview").json()
+        self.assertEqual(overview["config"]["upstream_base"], "https://independent.example")
+        self.assertEqual(overview["config"]["upstream_identity_base"], "")
+        self.assertEqual(overview["upstream_identity"]["current"], "https://independent.example")
+        self.assertEqual([row["identity_base"] for row in overview["upstream_identity"]["candidates"]],
+                         [original.upstream_base])
+
+    def test_upgrade_startup_auto_adopts_unique_previous_domain_after_409_lockup(self):
+        self.service.save_config({"sync_enabled": True, "max_new_keys": 10})
+        enabled = (new_rule("low_cost", "openai", enabled=True), new_rule("best_source", "openai", enabled=True))
+        self.rules(*enabled, new_rule("best_source", "anthropic", enabled=False))
+        first = self.job("/jobs/sync")
+        self.assertEqual(first["status"], "success", first)
+        group_ids = [row["id"] for row in self.sites.fake.local_groups]
+        account_ids = [row["id"] for row in self.sites.fake.accounts]
+        # Simulate pre-upgrade domain switch to /up-v2 without upstream_identity_base, hitting 409 GROUP_EXISTS.
+        self.service.save_config({"upstream_base": self.sites.base + "/up-v2", "upstream_site_mode": "new_site"})
+        failed = self.job("/jobs/low-cost")
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("GROUP_EXISTS", failed["error"])
+        future = time.time() + 900
+        for key in ("best_source:openai", "best_source:anthropic"):
+            self.service.store.put(key + "_schedule", {"conflict_until": future, "next_rank": future})
+        self.service.store.put("sync_schedule", {"next_run": future})
+        # Remove upstream_identity_base as an older config.json saved before this feature existed.
+        config = self.service.store.get("config")
+        config.pop("upstream_identity_base", None)
+        self.service.store.put("config", config)
+        self.service.close()
+
+        # Restarting with the upgraded Service auto-adopts the unique sibling profile.
+        restarted_at = time.time()
+        self.service = Service(self.root / "data", start_scheduler=False)
+        self.client.__exit__(None, None, None)
+        self.client = TestClient(create_app(service=self.service))
+        self.client.__enter__()
+        login = self.client.post("/api/auth/login", json={"password": "test-console-password"})
+        self.headers = {"X-CSRF-Token": login.json()["csrf"]}
+
+        self.assertEqual(self.service.public_config()["upstream_identity_base"], self.sites.base + "/up")
+        schedule = self.service.store.get("sync_schedule")
+        self.assertLessEqual(restarted_at, schedule["next_run"])
+        self.assertLessEqual(schedule["next_run"], time.time())
+        for strategy in ("low_cost", "best_source"):
+            key = strategy + ":openai"
+            schedule = self.service.store.get(key + "_schedule")
+            self.assertNotIn("conflict_until", schedule)
+            self.assertGreaterEqual(schedule["next_rank"], restarted_at)
+            self.assertEqual(self.service._due_stable_mode(key), "ranking")
+        self.assertEqual(self.service.store.get("best_source:anthropic_schedule"),
+                         {"conflict_until": future, "next_rank": future})
+        recovered = self.job("/jobs/sync")
+        self.assertEqual(recovered["status"], "success", recovered)
+        self.assertEqual([row["id"] for row in self.sites.fake.local_groups], group_ids)
+        self.assertEqual([row["id"] for row in self.sites.fake.accounts], account_ids)
+        self.assertTrue(all(row["credentials"]["base_url"] == self.sites.base + "/up-v2"
+                            for row in self.sites.fake.accounts))
+
+        # A later deliberate new_site choice already has upstream_identity_base in config.json and is never overridden on restart.
+        self.service.save_config({"upstream_base": self.sites.base + "/up-v3", "upstream_site_mode": "new_site"})
+        self.service.close()
+        self.service = Service(self.root / "data", start_scheduler=False)
+        self.assertEqual(self.service.public_config()["upstream_identity_base"], "")
+
+    def test_group_exists_409_backs_off_preferred_schedule_beyond_retry_minutes(self):
+        self.rules(new_rule("low_cost", "openai", enabled=True, retry_minutes=1))
+        self.assertEqual(self.job("/jobs/low-cost")["status"], "success")
+        self.service.save_config({"upstream_base": self.sites.base + "/up-v2", "upstream_site_mode": "new_site"})
+        started = time.time()
+        failed = self.job("/jobs/low-cost")
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("GROUP_EXISTS", failed["error"])
+        schedule = self.service.store.get("low_cost:openai_schedule")
+        self.assertGreaterEqual(schedule["next_rank"] - started, 14 * 60)
+        self.assertGreaterEqual(schedule["next_health"] - started, 14 * 60)
+        self.assertGreaterEqual(schedule["conflict_until"] - started, 14 * 60)
+        self.assertIsNone(self.service._due_stable_mode("low_cost:openai", started + 120))
+
+    def test_full_sync_continues_after_preferred_conflict_and_respects_backoff(self):
+        low = new_rule("low_cost", "openai", enabled=True)
+        best = new_rule("best_source", "openai", enabled=True)
+        self.rules(low)
+        installed = self.job("/jobs/low-cost")
+        self.assertEqual(installed["status"], "success", installed)
+        conflicting = next(row for row in self.sites.fake.local_groups if row["id"] == installed["result"]["local_group_id"])
+        self.service.save_config({"upstream_base": self.sites.base + "/up-v2", "upstream_site_mode": "new_site"})
+        self.rules(low, best)
+        key = "low_cost:openai"
+        group_path = "/down/api/v1/admin/groups"
+        self.sites.fake.requests.clear()
+
+        synced = self.job("/jobs/sync")
+
+        self.assertEqual(synced["status"], "partial", synced)
+        self.assertIn("409 GROUP_EXISTS", synced["result"]["errors"][0]["error"])
+        self.assertEqual(set(synced["result"]["stable"]), {"best_source:openai"})
+        self.assertTrue(any(group["status"] == "active" for group in self.client.get("/api/groups").json()["items"]))
+        self.assertEqual(self.service.store.get("report")["errors"], synced["result"]["errors"])
+        self.assertEqual(json.loads(self.service.config().report_file.read_text(encoding="utf-8"))["errors"],
+                         synced["result"]["errors"])
+        schedule = self.service.store.get(key + "_schedule")
+        self.assertGreater(schedule["conflict_until"], time.time())
+        self.assertTrue(any(method == "POST" and path == group_path and body["name"] == conflicting["name"]
+                            for method, path, body in self.sites.fake.requests))
+        self.sites.fake.requests.clear()
+
+        in_backoff = self.job("/jobs/sync")
+
+        self.assertEqual(in_backoff["status"], "partial", in_backoff)
+        self.assertIn("已暂停重试", in_backoff["result"]["errors"][0]["error"])
+        self.assertEqual(set(in_backoff["result"]["stable"]), {"best_source:openai"})
+        self.assertEqual(self.service.store.get(key + "_schedule"), schedule)
+        self.assertFalse(any(method == "POST" and path == group_path and body["name"] == conflicting["name"]
+                             for method, path, body in self.sites.fake.requests))
+
+        manual_conflict = self.job("/jobs/low-cost")
+        self.assertEqual(manual_conflict["status"], "failed", manual_conflict)
+        self.assertIn("GROUP_EXISTS", manual_conflict["error"])
+        self.assertGreater(self.service.store.get(key + "_schedule")["conflict_until"], schedule["conflict_until"])
+        conflicting["name"] = "Renamed existing preferred group"
+        manual_recovery = self.job("/jobs/low-cost")
+        self.assertEqual(manual_recovery["status"], "success", manual_recovery)
+        self.assertNotIn("conflict_until", self.service.store.get(key + "_schedule"))
+
+    def test_stale_adoption_expected_config_and_failed_config_write_preserve_session(self):
+        self.service.save_config({
+            "upstream_auth_mode": "session", "upstream_access_token": "up-token", "upstream_refresh_token": "up-refresh",
+        })
+        self.assertEqual(self.job("/jobs/sync")["status"], "success")
+        state_file = self.service.config().state_file
+        state_data = json.loads(state_file.read_text(encoding="utf-8"))
+        state_data["sessions"]["upstream"] = {
+            "api_url": self.service.config().upstream_api, "identity_api": self.service.config().upstream_identity_api,
+            "email": "test@example.com", "access_token": "rotated-access", "refresh_token": "rotated-refresh",
+        }
+        state_file.write_text(json.dumps(state_data), encoding="utf-8")
+        # R5: a failed config.json write must NOT destroy the cached rotated session.
+        with patch("relaydesk.configuration.write_private_json", side_effect=OSError("disk full")):
+            with self.assertRaises(SyncError):
+                self.service.save_config({"upstream_access_token": "new-access", "upstream_refresh_token": "new-refresh"})
+        still_cached = json.loads(state_file.read_text(encoding="utf-8"))["sessions"]["upstream"]
+        self.assertEqual(still_cached["refresh_token"], "rotated-refresh")
+
+        # R10: explicit manual identity equal to the new live base (/api/v1/) selects the new profile, not old identity.
+        saved = self.service.save_config({
+            "upstream_base": self.sites.base + "/up-v2",
+            "upstream_identity_base": self.sites.base + "/up-v2/api/v1/",
+        })
+        self.assertEqual(saved["upstream_identity_base"], "")
+        self.assertNotEqual(self.service.config().state_file, state_file)
+
+        # R2: stale expected_config in adoption request is rejected atomically.
+        response = self.client.put("/api/config", json={
+            "upstream_identity_base": self.sites.base + "/up",
+            "expected_config": {
+                "upstream_base": self.sites.base + "/up-v3",
+                "upstream_email": "test@example.com",
+                "target_base": self.sites.base + "/down",
+            },
+        }, headers=self.headers)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("刷新后重试", response.json()["error"])
+
+    def test_uncertain_account_write_and_malformed_email_and_ipv6_equivalence(self):
+        # R9: equivalent IPv6 literals are rejected as upstream_identity_base == target_base.
+        response = self.client.put("/api/config", json={
+            "upstream_base": "https://up.example.com",
+            "target_base": "http://[::1]:8080",
+            "upstream_identity_base": "http://[0:0:0:0:0:0:0:1]:8080",
+        }, headers=self.headers)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("不能相同", response.json()["error"])
+
+        # R3: lost response after preferred account key PUT marks key_uncertain and prevents reverting to stale key A.
+        self.sites.fake.healthy_group_ids = {7, 8}
+        self.service.save_config({"max_new_keys": 10})
+        self.rules(new_rule("best_source", "openai", enabled=True))
+        first = self.job("/jobs/best-source")
+        self.assertEqual(first["status"], "success", first)
+        account_id = first["result"]["local_account_id"]
+        original_secret = self.sites.fake.accounts[0]["credentials"]["api_key"]
+        original_handle = self.sites.fake.handle
+
+        def drop_after_commit(method, raw_path, headers, body):
+            status, data = original_handle(method, raw_path, headers, body)
+            if method == "PUT" and raw_path == f"/down/api/v1/admin/accounts/{account_id}" and "credentials" in (body or {}):
+                return 503, None
+            return status, data
+
+        self.sites.fake.handle = drop_after_commit
+        try:
+            uncertain = self.job("/jobs/best-source", {"upstream_id": 8})
+        finally:
+            self.sites.fake.handle = original_handle
+        self.assertEqual(uncertain["status"], "failed")
+        switched_secret = self.sites.fake.accounts[0]["credentials"]["api_key"]
+        self.assertNotEqual(switched_secret, original_secret)
+        self.service.save_config({"upstream_base": self.sites.base + "/up-v2", "upstream_site_mode": "same_site"})
+        self.sites.fake.healthy_group_ids = set()
+        deferred = self.job("/jobs/best-source")
+        self.assertEqual(deferred["status"], "success", deferred)
+        # Must NOT overwrite the already-committed key B back to stale key A.
+        self.assertEqual(self.sites.fake.accounts[0]["credentials"]["api_key"], switched_secret)
+        self.assertEqual(self.sites.fake.accounts[0]["credentials"]["base_url"], self.sites.base + "/up")
+
+        # R8: non-string upstream_email in legacy config.json does not break Service startup or /api/overview.
+        corrupt = self.service.store.get("config")
+        corrupt["upstream_email"] = None
+        self.service.store.put("config", corrupt)
+        self.service.close()
+        self.service = Service(self.root / "data", start_scheduler=False)
+        self.client.__exit__(None, None, None)
+        self.client = TestClient(create_app(service=self.service))
+        self.client.__enter__()
+        login = self.client.post("/api/auth/login", json={"password": "test-console-password"})
+        self.headers = {"X-CSRF-Token": login.json()["csrf"]}
+        overview = self.client.get("/api/overview")
+        self.assertEqual(overview.status_code, 200)
+        self.assertEqual(overview.json()["upstream_identity"]["candidates"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

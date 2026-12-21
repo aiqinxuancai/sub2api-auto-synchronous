@@ -120,6 +120,14 @@
         </div>
 
         <div id="sync-notice" class="notice" hidden></div>
+        <div id="identity-notice" class="notice identity-notice" hidden>
+          <div>
+            <strong id="identity-notice-site"></strong>
+            <p id="identity-notice-counts"></p>
+            <p>同站换域名后，新站点身份会尝试创建同名分组，触发 409 GROUP_EXISTS。沿用原站点身份可恢复分组及成员绑定。</p>
+          </div>
+          <button id="identity-adopt" class="button small" type="button">沿用原站点身份</button>
+        </div>
 
         <div id="stable-panels" class="stable-panels"></div>
 
@@ -164,6 +172,23 @@
             <div class="panel settings-panel">
               <div class="settings-title"><span class="site-icon"><svg class="icon"><use href="#i-upload"/></svg></span><div><h2>上游站点</h2><p>使用普通用户账号读取可用分组。</p></div></div>
               <label class="field">站点地址<input name="upstream_base" type="url" required placeholder="https://upstream.example.com"></label>
+              <p id="upstream-identity-note" class="identity-note" hidden></p>
+              <fieldset id="upstream-domain-switch" class="domain-switch" hidden>
+                <legend>更换站点地址的方式</legend>
+                <label>
+                  <input type="radio" name="site-mode" data-site-mode value="same_site" checked>
+                  <span><strong>仅更换同一上游站点的域名</strong><small>保留已有本地分组、优选分组与成员绑定，下次同步自动更新转发账号上游地址。</small></span>
+                </label>
+                <label>
+                  <input type="radio" name="site-mode" data-site-mode value="new_site">
+                  <span><strong>切换到全新的上游站点</strong><small>创建全新状态与分组，不接管原站点的本地资源。</small></span>
+                </label>
+              </fieldset>
+              <details class="identity-details" id="upstream-identity-details">
+                <summary>原站点身份与域名迁移</summary>
+                <div id="upstream-identity-candidates" hidden></div>
+                <label class="field">原站点地址（同站换域名恢复）<input name="upstream_identity_base" type="url" placeholder="留空表示使用当前站点地址"><small>正常更换同站域名时会自动保留，无需手动填写；仅在已发生 409 重名冲突或旧状态文件丢失时填写原域名恢复。</small></label>
+              </details>
               <label class="field">认证方式<select name="upstream_auth_mode"><option value="login">邮箱与密码</option><option value="session">导入登录会话</option></select></label>
               <label class="field">登录邮箱<input name="upstream_email" type="email" autocomplete="off" placeholder="user@example.com"></label>
               <div data-auth="upstream:login"><label class="field">登录密码<input name="upstream_password" type="password" autocomplete="new-password" placeholder="请输入上游密码"></label></div>

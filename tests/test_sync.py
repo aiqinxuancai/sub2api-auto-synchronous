@@ -1,12 +1,14 @@
 """HTTP integration tests: lifecycle, health filtering, auth and repeatability."""
 
 import copy
+import hashlib
 import json
 import logging
 import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,6 +27,8 @@ def iso_after(seconds=300):
 
 
 class FakeSites:
+    upstream_prefixes = ("/up", "/up-v2", "/up-v3")
+
     def __init__(self):
         self.groups = [
             {"id": 7, "name": "Alpha", "platform": "openai", "status": "active",
@@ -83,10 +87,25 @@ class FakeSites:
         return {"items": items, "total": len(items) + int(self.incomplete),
                 "generated_at": iso_after(-1), "stale": self.stale}
 
+    @classmethod
+    def canonical_path(cls, path):
+        prefix, _, suffix = path[1:].partition("/")
+        return "/up/" + suffix if "/" + prefix in cls.upstream_prefixes else path
+
+    def error_reason(self, status, raw_path):
+        path = self.canonical_path(urlsplit(raw_path).path)
+        if status == 429 and self.hourly_key_limit:
+            return "API_KEY_CREATE_RATE_LIMITED"
+        if status == 403 and self.key_count_limit and path == "/up/api/v1/keys":
+            return "API_KEY_COUNT_EXCEEDED"
+        if status == 409 and (path == "/down/api/v1/admin/groups" or path.startswith("/down/api/v1/admin/groups/")):
+            return "GROUP_EXISTS"
+        return None
+
     def handle(self, method, raw_path, headers, body):
         parsed = urlsplit(raw_path)
-        path, query = parsed.path, parse_qs(parsed.query)
-        self.requests.append((method, path, copy.deepcopy(body)))
+        path, query = self.canonical_path(parsed.path), parse_qs(parsed.query)
+        self.requests.append((method, parsed.path, copy.deepcopy(body)))
         if path == "/up/api/v1/auth/login":
             self.logins += 1
             return 200, {"access_token": "up-token", "refresh_token": "up-refresh", "expires_in": 3600}
@@ -142,6 +161,8 @@ class FakeSites:
                     return 403, None
                 if path.endswith("groups") and self.deny_groups:
                     return 403, None
+                if path.endswith("groups") and any(row["name"] == body["name"] for row in rows):
+                    return 409, None
                 if path.endswith("accounts") and self.deny_accounts:
                     return 400, {"message": "account rejected"}
                 created = copy.deepcopy(body)
@@ -150,7 +171,7 @@ class FakeSites:
                 created["id"] = max([item["id"] for item in rows] + [10]) + 1
                 created["status"] = "active"
                 if path.endswith("keys"):
-                    created.update({"key": "sk-fake-test-secret", "quota": 0, "quota_used": 0})
+                    created.update({"key": f"sk-fake-test-secret-{created['id']}", "quota": 0, "quota_used": 0})
                 if path.endswith("accounts"):
                     created["schedulable"] = True
                     if self.ignore_account_groups_on_create:
@@ -167,6 +188,8 @@ class FakeSites:
                     body.pop("schedulable", None)  # Real API requires the separate POST route.
                     body = copy.deepcopy(body)
                     if root.endswith("groups"):
+                        if any(other["id"] != item_id and other["name"] == body.get("name") for other in rows):
+                            return 409, None
                         self.store_pricing(body, row)
                     row.update(body)
                     return 200, copy.deepcopy(row)
@@ -207,10 +230,8 @@ class SyncIntegrationTests(unittest.TestCase):
                 status, data = fake.handle(self.command, self.path, self.headers, payload)
                 envelope = {"code": 0 if status == 200 else status,
                             "message": "success" if status == 200 else "rejected", "data": data}
-                if status == 429 and fake.hourly_key_limit:
-                    envelope["reason"] = "API_KEY_CREATE_RATE_LIMITED"
-                if status == 403 and fake.key_count_limit and urlsplit(self.path).path == "/up/api/v1/keys":
-                    envelope["reason"] = "API_KEY_COUNT_EXCEEDED"
+                if reason := fake.error_reason(status, self.path):
+                    envelope["reason"] = reason
                 raw = json.dumps(envelope).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -887,6 +908,179 @@ class SyncIntegrationTests(unittest.TestCase):
         self.assertEqual(self.fake.mutations(), [])
         self.assertEqual(group["model_allowlist"]["models"], models)
 
+    def test_kept_route_migrates_only_with_a_confirmed_key_and_adds_models_in_the_same_write(self):
+        self.cycle()
+        original = self.config.upstream_base
+        self.config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original)
+        account = self.fake.accounts[0]
+        original_credentials = copy.deepcopy(account["credentials"])
+        state = State(self.config)
+        digest = state.data["groups"]["7"]["key_digest"]
+        state.data["groups"]["7"]["key_digest"] = "mismatched-digest"
+        state.save()
+        self.fake.healthy_group_ids.clear()
+        self.fake.model_health["model-d"] = "failed"
+        self.fake.requests.clear()
+
+        unconfirmed = self.cycle()
+
+        self.assertEqual(unconfirmed["errors"], [])
+        self.assertEqual(unconfirmed["endpoints_updated"], 0)
+        self.assertIn("无法确认当前上游 Key", next(warning["warning"] for warning in unconfirmed["warnings"]
+                                                 if warning.get("account_id") == account["id"]))
+        self.assertEqual(account["credentials"], original_credentials)
+        self.assertEqual(self.fake.mutations(), [])
+
+        state = State(self.config)
+        state.data["groups"]["7"]["key_digest"] = digest
+        state.save()
+        self.fake.requests.clear()
+        recovered = self.cycle()
+
+        self.assertEqual((recovered["errors"], recovered["endpoints_updated"], recovered["models_added"]), ([], 1, 1))
+        self.assertEqual(account["credentials"], {**original_credentials, "base_url": self.config.upstream_base,
+                         "model_mapping": {**original_credentials["model_mapping"], "model-d": "model-d"}})
+        self.assertEqual(len([1 for method, path, body in self.fake.mutations() if method == "PUT" and
+                              path == f"/down/api/v1/admin/accounts/{account['id']}" and "credentials" in body]), 1)
+        self.assertFalse(any(path.startswith("/up-v2/") for _, path, _ in self.fake.mutations()))
+
+    def test_kept_route_endpoint_update_is_deferred_when_the_cycle_halts(self):
+        self.cycle()
+        old_accounts = copy.deepcopy(self.fake.accounts)
+        original = self.config.upstream_base
+        self.config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original)
+        self.fake.healthy_group_ids = {8}
+        self.fake.deny_groups = True
+        self.fake.requests.clear()
+
+        report = self.cycle()
+
+        self.assertIn("HTTP 403", report["errors"][0]["error"])
+        self.assertEqual((report["endpoints_updated"], report["warnings"]), (0, []))
+        self.assertEqual(self.fake.accounts, old_accounts)
+        self.assertFalse(any("/admin/accounts/" in path for _, path, _ in self.fake.mutations()))
+
+    def test_endpoint_enforcement_continues_on_an_account_error_and_stops_on_rate_limit(self):
+        self.fake.healthy_group_ids = {7, 8, 9}
+        self.cycle()
+        original_accounts = copy.deepcopy(self.fake.accounts)
+        original = self.config.upstream_base
+        self.config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original)
+        self.fake.healthy_group_ids.clear()
+        engine = Synchronizer(self.config, State(self.config))
+        request = engine.target.request
+        attempts = []
+
+        def refuse_update(method, path, payload=None):
+            if method == "PUT" and path.startswith("/admin/accounts/") and "credentials" in payload:
+                attempts.append(int(path.rsplit("/", 1)[1]))
+                raise APIError(400 if len(attempts) == 1 else 429, method, path)
+            return request(method, path, payload)
+
+        with patch.object(engine.target, "request", side_effect=refuse_update):
+            report = engine.cycle()
+
+        self.assertEqual(len(original_accounts), 3)
+        self.assertEqual(attempts, [account["id"] for account in original_accounts[:2]])
+        self.assertEqual([entry["account_id"] for entry in report["errors"]], attempts)
+        self.assertEqual(report["endpoints_updated"], 0)
+        self.assertEqual(self.fake.accounts, original_accounts)
+
+    def test_endpoint_key_fallback_requires_recorded_id_or_one_usable_named_key(self):
+        self.cycle()
+        original = self.config.upstream_base
+        config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original)
+        engine = Synchronizer(config, State(config))
+        first = self.fake.keys[0]
+        second = {**first, "id": first["id"] + 1, "key": "sk-second-test-key"}
+        self.fake.keys.append(second)
+        account = engine.target.list_all("/admin/accounts")[0]
+        self.fake.requests.clear()
+
+        with self.assertLogs("sub2api-sync", "WARNING") as logs:
+            result = engine.refresh_account_base_url(account, 7, None, None, "保留路由", allow_key_name_fallback=True)
+        self.assertIsNone(result)
+        self.assertIn("无法确认当前上游 Key", "\n".join(logs.output))
+        self.assertEqual(self.fake.mutations(), [])
+
+        for recorded_id in (second["id"] + 1, second["id"]):
+            with self.subTest(recorded_id=recorded_id):
+                # The first key still has the canonical name and is usable.
+                engine.keys = None
+                second["status"] = "inactive"
+                self.assertIsNone(engine.refresh_account_base_url(
+                    account, 7, recorded_id, None, "保留路由", allow_key_name_fallback=True))
+                self.assertEqual(self.fake.mutations(), [])
+
+        second.update(status="active", name="renamed")
+        engine.keys = [{**second, "key": "sk-***"}]
+        with patch.object(engine.upstream, "request", return_value=first) as detail:
+            mismatched = engine.refresh_account_base_url(
+                account, 7, second["id"], None, "保留路由", allow_key_name_fallback=True)
+        detail.assert_called_once_with("GET", f"/keys/{second['id']}")
+        self.assertIsNone(mismatched)
+        self.assertEqual(self.fake.mutations(), [])
+
+        engine.keys = None
+        resolved = engine.refresh_account_base_url(
+            account, 7, second["id"], None, "保留路由", allow_key_name_fallback=True)
+
+        self.assertEqual(resolved["id"], second["id"])
+        self.assertEqual(self.fake.accounts[0]["credentials"]["api_key"], second["key"])
+        self.assertEqual(self.fake.accounts[0]["credentials"]["base_url"], config.upstream_base)
+        self.assertEqual(len(self.fake.mutations()), 1)
+
+    def test_endpoint_enforcement_skips_ambiguous_or_mismatched_local_resources(self):
+        self.cycle()
+        original = self.config.upstream_base
+        config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original)
+        engine = Synchronizer(config, State(config))
+        mapping = engine.state.data["groups"]["7"]
+        group = next(row for row in engine.target.list_all("/admin/groups") if row["id"] == mapping["local_group_id"])
+        account = engine.target.list_all("/admin/accounts")[0]
+        duplicate_group = {**group, "id": group["id"] + 100}
+        duplicate_account = {**account, "id": account["id"] + 100, "status": "inactive", "schedulable": False}
+        cases = (
+            ("duplicate group", [group, duplicate_group], [account], {}),
+            ("duplicate inactive account", [group], [account, duplicate_account], {}),
+            ("recorded account differs", [group], [account], {"local_account_id": duplicate_account["id"]}),
+            ("recorded group differs", [group], [account], {"local_group_id": duplicate_group["id"]}),
+            ("group not bound", [group], [{**account, "group_ids": [duplicate_group["id"]]}], {}),
+            ("group resolved by state is not bound", [{**group, "description": ""}],
+             [{**account, "group_ids": [duplicate_group["id"]]}], {}),
+        )
+        self.fake.requests.clear()
+        with patch.object(engine, "refresh_account_base_url", wraps=engine.refresh_account_base_url) as refresh:
+            for case, groups, accounts, overrides in cases:
+                with self.subTest(case=case), self.assertLogs("sub2api-sync", "WARNING"):
+                    engine.state.data["groups"]["7"] = {**mapping, **overrides}
+                    report = {"actions": [], "warnings": [], "errors": []}
+                    engine._enforce_upstream_base(groups, accounts, report)
+                    self.assertEqual(report["errors"], [])
+                    self.assertEqual(report["actions"], [])
+                    self.assertEqual([entry["account_id"] for entry in report["warnings"]], [account["id"]])
+            refresh.assert_not_called()
+        self.assertEqual(self.fake.mutations(), [])
+        self.assertEqual(engine.endpoints_updated, 0)
+
+    def test_unbound_preserved_route_cannot_update_its_endpoint_via_a_new_model(self):
+        self.cycle()
+        account = self.synced_account()
+        account["group_ids"] = [999]
+        saved = copy.deepcopy(account["credentials"])
+        original = self.config.upstream_base
+        self.config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original)
+        self.fake.healthy_group_ids.clear()
+        self.fake.model_health["model-d"] = "failed"
+        self.fake.requests.clear()
+
+        report = self.cycle()
+
+        self.assertEqual(account["credentials"], saved)
+        self.assertEqual((report["endpoints_updated"], report["models_added"]), (0, 0))
+        self.assertTrue(any(warning.get("account_id") == account["id"] for warning in report["warnings"]))
+        self.assertFalse(any("credentials" in (body or {}) for _, _, body in self.fake.mutations()))
+
     def test_kept_route_waits_for_new_models_when_its_key_cannot_be_confirmed(self):
         self.cycle()
         before = copy.deepcopy((self.fake.local_groups, self.fake.accounts))
@@ -1395,6 +1589,23 @@ class SyncIntegrationTests(unittest.TestCase):
         self.assertEqual(self.fake.logins, 0)
         self.assertEqual(State(self.config).data["sessions"]["upstream"]["refresh_token"], "rotated-refresh")
 
+    def test_client_uses_rotated_session_only_while_configured_tokens_match(self):
+        for role in ("upstream", "target"):
+            with self.subTest(role=role):
+                config = replace(self.config, **{role + "_access_token": "old-access", role + "_refresh_token": "old-refresh"})
+                state = State(config)
+                client = Client(config, state, role)
+                client._save_session({"access_token": "rotated-access", "refresh_token": "rotated-refresh"})
+                cached = State(config).data["sessions"][role]
+                self.assertEqual(cached["config_token_digest"], hashlib.sha256(b"old-access|old-refresh").hexdigest())
+                reused = Client(config, State(config), role)
+                self.assertEqual((reused.access_token, reused.refresh_token), ("rotated-access", "rotated-refresh"))
+
+                config = replace(config, **{role + "_access_token": "new-access", role + "_refresh_token": "new-refresh"})
+                replacement = Client(config, State(config), role)
+
+                self.assertEqual((replacement.access_token, replacement.refresh_token), ("new-access", "new-refresh"))
+
     def test_pagination_reads_all_keys_before_reusing_existing_named_key(self):
         synchronizer = Synchronizer(self.config, State(self.config))
         name = f"sub2api-sync-{synchronizer.target_id}-g7"
@@ -1412,6 +1623,23 @@ class SyncIntegrationTests(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.fake.local_groups[-1]["status"], "active")
 
+    def test_explicit_group_scope_limits_endpoint_updates_for_preserved_routes(self):
+        self.fake.healthy_group_ids = {7, 8}
+        self.assertEqual(self.cycle()["errors"], [])
+        original = self.config.upstream_base
+        self.config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original, group_ids={8})
+        self.fake.healthy_group_ids.clear()
+        self.fake.requests.clear()
+
+        report = self.cycle()
+
+        scoped, unscoped = self.synced_account(8), self.synced_account(7)
+        self.assertEqual((report["errors"], report["warnings"], report["endpoints_updated"]), ([], [], 1))
+        self.assertEqual(scoped["credentials"]["base_url"], self.config.upstream_base)
+        self.assertEqual(unscoped["credentials"]["base_url"], original)
+        self.assertEqual([entry["account_id"] for entry in report["actions"] if entry["action"] == "update_upstream_base"],
+                         [scoped["id"]])
+
     def test_state_identity_prevents_cross_site_mapping_reuse(self):
         self.cycle()
         self.config.target_base = "http://other.example"
@@ -1423,7 +1651,7 @@ class SyncIntegrationTests(unittest.TestCase):
         self.fake.deny_groups = True
         report = self.cycle()
         serialized = json.dumps(report)
-        for secret in ("test-password", "test-admin-key", "sk-fake-test-secret", "up-token"):
+        for secret in ("test-password", "test-admin-key", self.fake.keys[0]["key"], "up-token"):
             self.assertNotIn(secret, serialized)
 
     def test_invalid_rate_is_rejected_before_any_mutation(self):

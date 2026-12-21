@@ -4,21 +4,23 @@ import copy
 import csv
 import hashlib
 import io
+import json
 import logging
 import re
 import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sync_sub2api import (DEFAULT_ACCOUNT_CONCURRENCY, DEFAULT_PRICE_SYNC_PLATFORMS, DEFAULT_PROVIDERS_MIN_GROUPS,
-                          PROGRESS, APIError, Client,
-                          Config, State, SyncError, Synchronizer, account_concurrency, platform_limits, select_usable,
-                          state_lock)
+                          LOG, PROGRESS, APIError, Client, Config, State, SyncError, Synchronizer, account_concurrency,
+                          canonical_endpoint, normalize_base, platform_limits, select_usable, state_lock,
+                          write_private_json)
 from provider_ranking import PLATFORMS
 
 from .storage import Store
@@ -30,6 +32,8 @@ from .rules import (CADENCE, DEFAULTS, LEGACY_SETTINGS, normalize_rules, rule_ke
 from .scoring import DEFAULT_WEIGHTS
 
 SECRETS = SECRET_FIELDS
+DEFAULT_UPSTREAM_BASE = "https://upstream.example.com"
+GROUP_EXISTS_BACKOFF_MINUTES = 15
 # Platform -> top N to sync (0 = no limit), the user's preferred-group rules, and platforms billed at upstream prices.
 SELECTION_DEFAULTS = {"sync_platform_limits": {"openai": 0}, "stable_groups": [],
                       "price_sync_platforms": list(DEFAULT_PRICE_SYNC_PLATFORMS)}
@@ -45,10 +49,17 @@ QUOTA_SCOPES = {"selected", "all_members", "all_employees"}
 LIVE_SETTINGS = {"sync_enabled", "interval_minutes"}
 
 
+def _normalized_saved_base(value, name):
+    try:
+        return normalize_base(value, name)[0]
+    except SyncError:
+        return value  # Invalid legacy URLs can be repaired by a subsequent save.
+
+
 def default_settings():
     return {
         **copy.deepcopy(SELECTION_DEFAULTS),
-        "upstream_base": "https://upstream.example.com", "target_base": "http://127.0.0.1:8080",
+        "upstream_base": DEFAULT_UPSTREAM_BASE, "upstream_identity_base": "", "target_base": "http://127.0.0.1:8080",
         "upstream_email": "", "target_email": "", **{key: "" for key in SECRETS},
         "upstream_auth_mode": "login", "target_auth_mode": "key",
         "interval_minutes": 30, "prefix": "upstream-", "rate_factor": 1.0, "group_ids": [],
@@ -156,15 +167,36 @@ class Service:
         if self.store.get("config") is None:
             self._initialize_config()
         values = self.store.get("config")
+        had_identity_field = "upstream_identity_base" in values
+        identity_base = values.get("upstream_identity_base", "")
         migrated = {key: value for key, value in {**copy.deepcopy(SELECTION_DEFAULTS), **values,
+                                                   "upstream_identity_base": identity_base if isinstance(identity_base, str) else "",
                                                    "disable_unavailable": False,
                                                    "account_concurrency": account_concurrency(values),
                                                    "providers_min_groups": values.get("providers_min_groups", DEFAULT_PROVIDERS_MIN_GROUPS),
                                                    "sync_platform_limits": platform_limits(values),
                                                    "stable_groups": stable_rules(values)}.items()
                     if key not in OBSOLETE_SETTINGS}
+        auto_adopted = None
+        if (not had_identity_field and not migrated["upstream_identity_base"]
+                and migrated.get("upstream_base") != DEFAULT_UPSTREAM_BASE
+                and self._has_matching_group_exists_failure(migrated)):
+            info = self.upstream_identity_info(migrated)
+            if not info["has_routes"] and len(info["candidates"]) == 1:
+                auto_adopted = info["candidates"][0]
+                now = time.time()
+                if migrated.get("sync_enabled"):
+                    self.store.put("sync_schedule", {"next_run": now})
+                for key, rule in self._rules(migrated).items():
+                    if rule["enabled"]:
+                        self._schedule_stable_now(key, rule, now)
+                migrated["upstream_identity_base"] = auto_adopted["identity_base"]
         if migrated != values:
             self.store.put("config", migrated)
+        if auto_adopted is not None:
+            self.log("INFO", f"升级迁移：检测到 409 重名冲突，已自动沿用原上游站点身份 "
+                             f"{auto_adopted['identity_base']}（含 {auto_adopted['groups']} 个普通分组、"
+                             f"{auto_adopted['stable_groups']} 个优选分组）")
         # Older releases queued removed rules for disabling; retire that work without touching routes.
         for key in self.store.get("stable_retired", []):
             if key not in self._rules(migrated):
@@ -220,6 +252,7 @@ class Service:
 
     def merge_config(self, patch):
         values = self.store.get("config")
+        old_identity = values["upstream_identity_base"]
         for key, value in patch.items():
             if key not in values:
                 raise SyncError(f"未知配置项：{key}")
@@ -255,10 +288,11 @@ class Service:
             if type(values[key]) is not bool:
                 raise SyncError(f"{key} 必须为开关值")
         values["disable_unavailable"] = False  # Legacy clients cannot re-enable destructive cleanup.
-        for key in SECRETS | {"upstream_base", "target_base", "upstream_email", "target_email",
+        for key in SECRETS | {"upstream_base", "upstream_identity_base", "target_base", "upstream_email", "target_email",
                               "prefix", "providers_path"}:
             if not isinstance(values[key], str):
                 raise SyncError("地址与凭据必须为文本")
+        values["upstream_identity_base"] = values["upstream_identity_base"].strip()
         if not isinstance(values["upstream_auth_mode"], str) or not isinstance(values["target_auth_mode"], str) or values["upstream_auth_mode"] not in {"login", "session"} or values["target_auth_mode"] not in {"key", "login", "session"}:
             raise SyncError("认证方式无效")
         values["rate_factor"] = amount(values["rate_factor"], "倍率系数")
@@ -267,50 +301,141 @@ class Service:
             raise SyncError("请求间隔不能超过 60 秒")
         if not values["providers_path"].startswith("/") or values["providers_path"].startswith("//"):
             raise SyncError("监测接口必须是站点内的路径")
+        if old_identity and values["upstream_identity_base"] and "target_base" in patch:
+            _, target_api = normalize_base(values["target_base"], "TARGET_BASE_URL")
+            identity_base, identity_api = normalize_base(values["upstream_identity_base"], "UPSTREAM_IDENTITY_BASE_URL")
+            if (identity_base == _normalized_saved_base(old_identity, "UPSTREAM_IDENTITY_BASE_URL")
+                    and canonical_endpoint(identity_api) == canonical_endpoint(target_api)):
+                # Moving the target to the old upstream URL clears the inherited identity.
+                values["upstream_identity_base"] = ""
         normalized = self.config(values)
         values["upstream_base"], values["target_base"] = normalized.upstream_base, normalized.target_base
+        values["upstream_identity_base"] = normalized.upstream_identity_base
         return values
 
     def save_config(self, patch):
+        patch = dict(patch)
+        site_mode = patch.pop("upstream_site_mode", None)
+        if site_mode not in (None, "same_site", "new_site"):
+            raise SyncError("上游站点切换方式无效")
+        expected = patch.pop("expected_config", None)
+        if expected is not None:
+            if (not isinstance(expected, dict) or not expected
+                    or set(expected) - {"upstream_base", "upstream_email", "target_base"}
+                    or any(not isinstance(value, str) for value in expected.values())):
+                raise SyncError("配置校验基线无效")
+        explicit_identity = "upstream_identity_base" in patch
+        raw_explicit_identity = (patch["upstream_identity_base"].strip()
+                                 if explicit_identity and isinstance(patch.get("upstream_identity_base"), str) else "")
         with self.settings_lock:
             previous = self.store.get("config")
+            old_base = _normalized_saved_base(previous["upstream_base"], "UPSTREAM_BASE_URL")
+            old_target = _normalized_saved_base(previous.get("target_base"), "TARGET_BASE_URL")
+            if expected is not None:
+                current_expected = {
+                    "upstream_base": old_base,
+                    "upstream_email": previous.get("upstream_email", ""),
+                    "target_base": old_target,
+                }
+                for key, value in expected.items():
+                    actual = current_expected[key]
+                    compare = _normalized_saved_base(value, key.upper()) if key.endswith("_base") else value
+                    if compare != actual:
+                        raise SyncError("配置已被其他页面修改，请刷新后重试")
             values = self.merge_config(patch)
+            old_alias = _normalized_saved_base(previous.get("upstream_identity_base", ""), "UPSTREAM_IDENTITY_BASE_URL")
+            old_identity = old_alias or old_base
+            new_base = values["upstream_base"]
+            email_changed = previous.get("upstream_email") != values["upstream_email"]
+            target_changed = old_target != values["target_base"]
+            base_changed = old_base != new_base
+            explicit_target_identity = (_normalized_saved_base(raw_explicit_identity, "UPSTREAM_IDENTITY_BASE_URL")
+                                        if raw_explicit_identity else "")
+            identity_explicitly_changed = explicit_identity and (
+                values["upstream_identity_base"] != old_alias
+                or (bool(explicit_target_identity) and explicit_target_identity == new_base and old_identity != new_base))
+            if site_mode == "new_site":
+                if identity_explicitly_changed and values["upstream_identity_base"]:
+                    raise SyncError("切换到全新上游站点时不能同时指定原站点地址")
+                values["upstream_identity_base"] = ""
+            elif site_mode == "same_site":
+                if email_changed or target_changed:
+                    raise SyncError("更改上游邮箱或本地站点时无法沿用原上游站点身份")
+                if identity_explicitly_changed and explicit_target_identity not in {"", old_identity}:
+                    raise SyncError("同时修改了原站点地址，请清空原站点地址或取消自动沿用后再保存")
+                values["upstream_identity_base"] = "" if old_identity == new_base else old_identity
+            elif not identity_explicitly_changed:
+                if email_changed or target_changed:
+                    values["upstream_identity_base"] = ""
+                elif base_changed:
+                    values["upstream_identity_base"] = (
+                        old_identity if old_identity != new_base and self._has_upstream_history(previous) else "")
+            config = self.config(values)
+            values["upstream_identity_base"] = config.upstream_identity_base
+
+            old_effective = (old_identity, previous.get("upstream_email"), old_target)
+            new_effective = (values["upstream_identity_base"] or new_base, values["upstream_email"], values["target_base"])
+            identity_changed = old_effective != new_effective
+            same_site_domain_changed = base_changed and not identity_changed
+            recovered_identity = (identity_changed and not target_changed and not email_changed
+                                  and bool(values["upstream_identity_base"]))
+            old_rules, new_rules = self._rules(previous), self._rules(values)
+            session_sides = [side for side in ("upstream", "target") if any(
+                previous.get(f"{side}_{token}") != values[f"{side}_{token}"]
+                for token in ("access_token", "refresh_token"))]
             with self.pending_lock:
                 if self.busy and any(self._busy_view(values, key) != self._busy_view(previous, key)
                                      for key in values if key not in LIVE_SETTINGS):
                     raise SyncError("任务执行中，请在完成后修改连接与同步参数")
-            self.store.put("config", values)
-            old_rules, new_rules = self._rules(previous), self._rules(values)
+            invalidate_sessions = session_sides and config.state_file.exists()
+            with state_lock(config.state_file) if invalidate_sessions else nullcontext():
+                self.store.put("config", values)
+                if invalidate_sessions:
+                    try:
+                        state = State(config)
+                        sessions = state.data["sessions"]
+                        if any(side in sessions for side in session_sides):
+                            for side in session_sides:
+                                sessions.pop(side, None)
+                            state.save()
+                    except (OSError, SyncError):
+                        self.log("WARNING", "配置已保存，但清理缓存会话失败；下次同步将校验新凭据")
             # Removing a rule only stops management. The state file retains its IDs and Keys.
             for key in old_rules.keys() - new_rules.keys():
                 self.store.put(key, None)
                 self.store.put(key + "_schedule", None)
-            if any(previous.get(key) != values[key] for key in ("upstream_base", "upstream_email", "target_base")):
+            if identity_changed:
                 self.store.put("report", {})
                 self.store.put("groups", [])
-                self.store.put("users", [])
-                self.store.put("connection_upstream", None)
-                self.store.put("connection_target", None)
                 for key in {*old_rules, *new_rules}:
                     self.store.put(key, {})
                     self.store.put(key + "_schedule", {})
-            if previous["target_base"] != values["target_base"]:
+            if target_changed:
+                self.store.put("users", [])
                 rule = self.store.get("quota_rule")
                 rule.update(enabled=False, user_ids=[], next_run_at=None)
                 self.store.put("quota_rule", rule)
                 self.store.put("quota_retry", None)
             for side in ("upstream", "target"):
-                if any(previous[key] != values[key] for key in values if key.startswith(side + "_")):
+                if any(previous.get(key) != values[key] for key in values
+                       if key.startswith(side + "_") and key != "upstream_identity_base"):
                     self.store.put("connection_" + side, None)
-            if previous["interval_minutes"] != values["interval_minutes"] or (
+            if values["sync_enabled"] and (same_site_domain_changed or recovered_identity):
+                self.store.put("sync_schedule", {"next_run": time.time()})
+            elif previous["interval_minutes"] != values["interval_minutes"] or (
                     not previous["sync_enabled"] and values["sync_enabled"]):
                 self.store.put("sync_schedule", {"next_run": time.time() + values["interval_minutes"] * 60})
             # Re-check immediately when a configured rule or its prerequisites change.
             prerequisites = previous.get("sync_accounts") != values["sync_accounts"]
             for key, rule in new_rules.items():
-                if prerequisites or old_rules.get(key) != new_rules.get(key):
-                    self.store.put(key + "_schedule", {entry: time.time() for _, entry, _ in CADENCE[rule["strategy"]]})
-            self.log("INFO", "连接与同步设置已保存")
+                if same_site_domain_changed or prerequisites or old_rules.get(key) != rule:
+                    self._schedule_stable_now(key, rule, time.time())
+            if same_site_domain_changed:
+                self.log("INFO", f"已更换同一上游站点的地址：{old_base} → {new_base}，沿用站点身份 {old_identity}")
+            elif recovered_identity:
+                self.log("INFO", f"已恢复原上游站点身份：{values['upstream_identity_base']}")
+            else:
+                self.log("INFO", "连接与同步设置已保存")
         return self.public_config()
 
     @staticmethod
@@ -321,6 +446,118 @@ class Service:
     def _rules(self, values=None):
         values = values or getattr(self.context, "settings", None) or self.store.get("config")
         return {rule_key(rule): rule for rule in stable_rules(values)}
+
+    def _schedule_stable_now(self, key, rule, now):
+        self.store.put(key + "_schedule", {entry: now for _, entry, _ in CADENCE[rule["strategy"]]})
+
+    @staticmethod
+    def _read_profile_state(path: Path) -> dict:
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return state if isinstance(state, dict) else {}
+
+    @staticmethod
+    def _state_route_mappings(state: dict):
+        groups = state.get("groups")
+        ordinary = (entry for entry in groups.values() if isinstance(entry, dict)) if isinstance(groups, dict) else ()
+        stable = (entry for key, entry in state.items()
+                  if key.startswith(("low_cost", "best_source")) and isinstance(entry, dict))
+        return ordinary, stable
+
+    @staticmethod
+    def _profile_route_counts(state: dict) -> tuple[int, int]:
+        ordinary, stable = Service._state_route_mappings(state)
+        return (sum(bool(entry.get("local_group_id") or entry.get("local_account_id")) for entry in ordinary),
+                sum(bool(entry.get("local_group_id") or entry.get("local_account_id")) for entry in stable))
+
+    @staticmethod
+    def _state_route_counts(path: Path) -> tuple[int, int]:
+        return Service._profile_route_counts(Service._read_profile_state(path))
+
+    @staticmethod
+    def _state_has_routes(path: Path) -> bool:
+        ordinary, stable = Service._state_route_mappings(Service._read_profile_state(path))
+        return (any(entry.get("local_group_id") or entry.get("local_account_id") or entry.get("upstream_key_id")
+                    for entry in ordinary)
+                or any(entry.get("local_group_id") or entry.get("local_account_id") or entry.get("upstream_id")
+                       for entry in stable))
+
+    def _has_matching_group_exists_failure(self, values: dict) -> bool:
+        try:
+            current_base, _ = normalize_base(values.get("upstream_base", ""), "UPSTREAM_BASE_URL")
+            current_target, _ = normalize_base(values.get("target_base", ""), "TARGET_BASE_URL")
+        except SyncError:
+            return False
+        current_email = values.get("upstream_email", "")
+        if not isinstance(current_email, str):
+            return False
+        for job in self.store.jobs(20):
+            if (job.get("kind") not in {"sync", "low_cost", "best_source"}
+                    or job.get("status") != "failed"
+                    or "GROUP_EXISTS" not in (job.get("error") or "")):
+                continue
+            payload = self.store.job_payload(job["id"]) or {}
+            settings = payload.get("_settings")
+            if not isinstance(settings, dict):
+                return True  # Legacy job without embedded settings
+            if (_normalized_saved_base(settings.get("upstream_base"), "UPSTREAM_BASE_URL") == current_base
+                    and settings.get("upstream_email", "") == current_email
+                    and _normalized_saved_base(settings.get("target_base"), "TARGET_BASE_URL") == current_target):
+                return True
+        return False
+
+    def _has_upstream_history(self, values: dict) -> bool:
+        try:
+            config = self.config(values)
+        except SyncError:
+            return False
+        return (bool(config.upstream_identity_base) or self._state_has_routes(config.state_file)
+                or bool(self.store.get("groups"))
+                or any((self.store.get(key) or {}).get("local_group_id") for key in self._rules(values)))
+
+    def upstream_identity_info(self, values=None) -> dict:
+        try:
+            config = self.config(values)
+        except SyncError:
+            return {"current": "", "migrated": False, "source_id": "", "has_routes": False, "candidates": []}
+        occupied_endpoints = {canonical_endpoint(config.upstream_identity_api), canonical_endpoint(config.target_api)}
+        try:
+            current_path = config.state_file.resolve()
+            paths = list((self.directory / "profiles").glob("*/state.json"))
+        except (OSError, RuntimeError):
+            paths = ()
+        candidates = []
+        for path in paths:
+            try:
+                if path.resolve() == current_path:
+                    continue
+                state = self._read_profile_state(path)
+                identity = state.get("identity")
+                if (type(state.get("version")) is not int or state["version"] != 1 or not isinstance(identity, dict)
+                        or identity.get("upstream_email") != config.upstream_email
+                        or identity.get("target_api") != config.target_api):
+                    continue
+                upstream_api = identity.get("upstream_api")
+                if not isinstance(upstream_api, str):
+                    continue
+                identity_base, identity_api = normalize_base(upstream_api, "UPSTREAM_IDENTITY_BASE_URL")
+                if canonical_endpoint(identity_api) in occupied_endpoints:
+                    continue
+                groups, stable_groups = self._profile_route_counts(state)
+                if not groups and not stable_groups:
+                    continue
+                updated_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+            except (OSError, ValueError, OverflowError, RuntimeError, SyncError):
+                continue
+            candidates.append({"identity_base": identity_base,
+                               "source_id": hashlib.sha256((identity_api + "|" + config.upstream_email).encode()).hexdigest()[:12],
+                               "groups": groups, "stable_groups": stable_groups, "updated_at": updated_at})
+        return {"current": config.effective_upstream_identity_base, "migrated": bool(config.upstream_identity_base),
+                "source_id": hashlib.sha256((config.upstream_identity_api + "|" + config.upstream_email).encode()).hexdigest()[:12],
+                "has_routes": self._state_has_routes(config.state_file),
+                "candidates": sorted(candidates, key=lambda row: row["updated_at"], reverse=True)}
 
     def redact(self, message):
         values = self.store.get("config", {})
@@ -484,12 +721,31 @@ class Service:
                 sync_candidates, _ = select_usable(*snapshot, config, engine.upstream.server_time)
                 engine.reserved_sync_groups = {row.source["id"] for row in sync_candidates}
             stable = {}
+            stable_errors = []
             for key, rule in rules.items():
-                if not preview and rule["enabled"] and config.sync_accounts:
-                    self.progress(f"检测优选分组「{rule_label(rule)}」")
-                    fallback = CADENCE[rule["strategy"]][-1][0]  # the lightest check when nothing is due
-                    stable[key] = self._reconcile_stable(key, engine, values, snapshot, self._due_stable_mode(key) or fallback)
+                if preview or not rule["enabled"] or not config.sync_accounts:
+                    continue
+                label = rule_label(rule)
+                schedule = self.store.get(key + "_schedule") or {}
+                if schedule.get("conflict_until", 0) > time.time():
+                    stable_errors.append({"error": f"优选分组「{label}」此前因本地同名分组冲突（409 GROUP_EXISTS）"
+                                                   "已暂停重试，请沿用原站点身份或处理同名分组后手动检测"})
+                    continue
+                self.progress(f"检测优选分组「{label}」")
+                fallback = CADENCE[rule["strategy"]][-1][0]  # the lightest check when nothing is due
+                try:
+                    stable[key] = self._reconcile_stable(
+                        key, engine, values, snapshot, self._due_stable_mode(key) or fallback)
+                except APIError as error:
+                    if error.status != 409 or error.code != "GROUP_EXISTS":
+                        raise
+                    message = f"优选分组「{label}」：{error}"
+                    LOG.error("%s", message)
+                    stable_errors.append({"error": message})
             report = engine.cycle(snapshot=snapshot)
+            if stable_errors:
+                report["errors"].extend(stable_errors)
+                write_private_json(config.report_file, report)
         if not preview:
             self.store.put("report", report)
             self._cache_groups(config, report)
@@ -503,6 +759,7 @@ class Service:
                 "reused_keys": report.get("reused_upstream_keys", 0),
                 "deactivated_surplus": report.get("deactivated_surplus", 0),
                 "concurrency_fixed": report.get("concurrency_fixed", 0),
+                "endpoints_updated": report.get("endpoints_updated", 0),
                 "pricing_updated": report.get("pricing_updated", 0),
                 "billing_refreshed": report.get("billing_refreshed", 0),
                 "models_added": report.get("models_added", 0)}
@@ -511,6 +768,8 @@ class Service:
         """First due check in cadence order; "ranking" comes first because it covers availability too."""
         now = time.time() if now is None else now
         schedule = self.store.get(key + "_schedule") or {}
+        if schedule.get("conflict_until", 0) > now:
+            return None
         cadence = CADENCE[key.split(":", 1)[0]]
         return next((mode for mode, entry, _ in cadence if schedule.get(entry, 0) <= now), None)
 
@@ -533,17 +792,21 @@ class Service:
         selector = SELECTORS[rule["strategy"]](engine, rule)
         try:
             result = selector.reconcile(snapshot, mode=mode, upstream_id=upstream_id)
-        except SyncError:
+        except SyncError as error:
             # Keep the last route report and any IDs recovered during the failed check.
             previous = self.store.get(key) or {}
-            previous.update({name: value for name, value in selector.mapping.items() if name not in {"keys", "key_digest"}})
+            previous.update({name: value for name, value in selector.mapping.items()
+                             if name not in {"keys", "key_digest", "key_uncertain"}})
             self.store.put(key, previous)
+            if isinstance(error, APIError) and error.status == 409 and error.code == "GROUP_EXISTS":
+                self._backoff_stable(key, rule, GROUP_EXISTS_BACKOFF_MINUTES)
             raise
         self.store.put(key, result)
         with self.settings_lock:
             # Intervals can change while work is running; schedule from the latest saved values.
             latest = self._rules(self.store.get("config")).get(key, rule)
             schedule = self.store.get(key + "_schedule") or {}
+            schedule.pop("conflict_until", None)
             now = time.time()
             for check, entry, interval in CADENCE[rule["strategy"]]:
                 if mode == "ranking" or check == mode:
@@ -553,6 +816,19 @@ class Service:
                     schedule[entry] = now + minutes * 60
             self.store.put(key + "_schedule", schedule)
         return result
+
+    def _backoff_stable(self, key, rule, min_minutes):
+        """Back off deterministic 409 conflicts so the worker stays responsive for config fixes."""
+        with self.settings_lock:
+            latest = self._rules(self.store.get("config")).get(key)
+            if latest is None:
+                return
+            schedule = self.store.get(key + "_schedule") or {}
+            retry_at = time.time() + max(latest["retry_minutes"], min_minutes) * 60
+            schedule["conflict_until"] = retry_at
+            for _, entry, _ in CADENCE[rule["strategy"]]:
+                schedule[entry] = max(schedule.get(entry, 0), retry_at)
+            self.store.put(key + "_schedule", schedule)
 
     def _cache_groups(self, config, report):
         state = State(config)
@@ -863,7 +1139,8 @@ class Service:
                 states[status["status"]] += 1
             key_ids.update(status.get("retained_key_ids", []))
             stable_models += len(status.get("models", [])) if status.get("status") == "active" else 0
-        return {"config": config, "stats": {**states, "visible": report.get("visible_groups", 0),
+        return {"config": config, "upstream_identity": self.upstream_identity_info(),
+                "stats": {**states, "visible": report.get("visible_groups", 0),
                                              "models": sum(len(group.get("models", [])) for group in groups if group["status"] == "active") +
                                                        stable_models,
                                              "excluded": len(report.get("excluded", [])),

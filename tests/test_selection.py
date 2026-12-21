@@ -1,8 +1,10 @@
 """Ranking, top-N policy and the stable lowest-price group's lifecycle."""
 
 import copy
+import hashlib
 import logging
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import call, patch
@@ -175,6 +177,80 @@ class SelectionIntegrationTests(unittest.TestCase):
         self.assertTrue(all(row["model_allowlist"]["models"] == test_sync.DECLARED for row in retired))
         kept = next(row for row in self.fake.local_groups if ":8]" in row.get("description", ""))
         self.assertEqual(kept["model_allowlist"]["models"], test_sync.DECLARED + ["model-d"])
+
+    def test_domain_switch_migrates_preserved_routes_and_leaves_retired_accounts_untouched(self):
+        original = self.config.upstream_base
+        self.fake.groups.extend([
+            {"id": 10, "name": "Gemini", "platform": "gemini", "status": "active", "rate_multiplier": 1},
+            {"id": 11, "name": "Surplus", "platform": "openai", "status": "active", "rate_multiplier": 1},
+        ])
+        self.all_healthy()
+        self.config.sync_limits = {"openai": 0, "gemini": 0}
+        self.assertEqual(self.cycle()["errors"], [])
+        self.config.sync_limits["openai"] = 1
+        self.assertEqual(self.cycle()["deactivated_surplus"], 3)
+        self.config.sync_limits["openai"] = 0
+        self.config.group_ids = {7, 8, 9, 10}
+        self.assertEqual(self.cycle()["errors"], [])
+
+        mapping = State(self.config).data["groups"]
+        by_source = {source: next(account for account in self.fake.accounts
+                                  if account["id"] == mapping[str(source)]["local_account_id"])
+                     for source in (7, 8, 9, 10, 11)}
+        self.assertEqual((by_source[11]["status"], by_source[11]["schedulable"]), ("inactive", False))
+        self.assertTrue(all(by_source[source]["status"] == "active" for source in (7, 8, 9, 10)))
+        previous = copy.deepcopy(by_source)
+        old_keys = copy.deepcopy(self.fake.keys)
+        self.fake.healthy_group_ids.remove(7)
+        self.config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original,
+                              sync_limits={"openai": 1}, dry_run=True)
+        self.fake.requests.clear()
+        preview = self.cycle()
+        exclusions = {row["upstream_id"]: row["reason"] for row in preview["excluded"]}
+        self.assertEqual((exclusions[7], exclusions[9], exclusions[10]),
+                         ("no_healthy_models", "outside_sync_top_n", "platform_not_selected"))
+        self.assertEqual(preview["endpoints_updated"], 0)
+        self.assertEqual(self.fake.mutations(), [])
+
+        self.config.dry_run = False
+        report = self.cycle()
+
+        self.assertEqual((report["errors"], report["warnings"], report["endpoints_updated"]), ([], [], 4))
+        self.assertEqual({row["account_id"] for row in report["actions"] if row["action"] == "update_upstream_base"},
+                         {by_source[source]["id"] for source in (7, 9, 10)})
+        for source in (7, 8, 9, 10):
+            with self.subTest(source=source):
+                before, after = previous[source], by_source[source]
+                self.assertEqual(after["credentials"], {**before["credentials"], "base_url": self.config.upstream_base})
+                self.assertEqual(after["group_ids"], before["group_ids"])
+        self.assertEqual(by_source[11], previous[11])
+        self.assertEqual(self.fake.keys, old_keys)
+        self.assertFalse(any(path.startswith("/up-v2/") for _, path, _ in self.fake.mutations()))
+
+    def test_key_reuse_reserves_all_active_duplicate_preferred_routes_and_state_references(self):
+        engine = Synchronizer(self.config, State(self.config))
+        low = f"[sub2api-lowcost:{engine.source_id}:openai]"
+        best = f"[sub2api-bestsource:{engine.source_id}:openai]"
+        gemini = f"[sub2api-bestsource:{engine.source_id}:gemini]"
+        groups = [{"id": local_id, "description": f"{marker}\n上游分组 #{group_id}", "status": status}
+                  for local_id, marker, group_id, status in (
+                      (11, low, 7, "active"), (12, low, 8, "inactive"), (13, low, 9, "inactive"),
+                      (14, best, 10, "active"), (15, best, 11, "inactive"), (16, gemini, 12, "inactive"))]
+        accounts = [
+            {"id": 21, "notes": low, "status": "inactive", "schedulable": True},
+            {"id": 22, "notes": low, "status": "inactive", "schedulable": False},
+            {"id": 23, "notes": gemini, "status": "inactive", "schedulable": False},
+            {"id": 24, "notes": "原绑定账号", "status": "active"},
+        ]
+        engine.state.data.update({
+            "low_cost:openai": {"upstream_id": 20, "keys": {"20": 30}},
+            "best_source:gemini": {"upstream_id": 21, "keys": {"21": 31}, "local_account_id": 24},
+        })
+
+        reuse = engine.build_key_reuse_context(groups, accounts)
+
+        self.assertEqual(reuse.reserved_group_ids, {7, 8, 9, 10, 20, 21})
+        self.assertEqual(reuse.reserved_key_ids, {30, 31})
 
     def test_fatal_error_pending_count_uses_rank_order(self):
         self.all_healthy()
@@ -651,6 +727,71 @@ class LowCostTests(unittest.TestCase):
         self.assertEqual((result["reason"], result["upstream_id"], result["local_rate"]), ("pending_upstream_key", 8, 3))
         self.assertEqual(group["rate_multiplier"], 3)
 
+    def test_preferred_route_migrates_while_waiting_for_a_key_or_when_channel_is_missing(self):
+        original = self.config.upstream_base
+        self.healthy = {8}
+        first = self.check()
+        self.assertEqual(first["upstream_id"], 8)
+        account = next(row for row in self.fake.accounts if row["id"] == first["local_account_id"])
+        original_credentials = copy.deepcopy(account["credentials"])
+        original_keys = copy.deepcopy(self.fake.keys)
+        self.healthy = {7}
+        self.fake.key_count_limit = True
+        self.config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original)
+        self.fake.requests.clear()
+
+        pending = self.check("health")
+
+        self.assertEqual((pending["reason"], pending["upstream_id"], pending["errors"]), ("pending_upstream_key", 8, []))
+        self.assertEqual(account["credentials"], {**original_credentials, "base_url": self.config.upstream_base})
+        self.assertTrue(any(method == "POST" and path == "/up-v2/api/v1/keys" for method, path, _ in self.fake.requests))
+        self.assertEqual(self.fake.keys, original_keys)
+
+        self.healthy.clear()
+        self.fake.groups = [row for row in self.fake.groups if row["id"] != 8]
+        self.config = replace(self.config, upstream_base=original + "-v3")
+        self.fake.requests.clear()
+        no_candidates = self.check("health")
+
+        self.assertEqual((no_candidates["decision"], no_candidates["upstream_id"], no_candidates["errors"]),
+                         ("no_candidates", 8, []))
+        self.assertEqual((no_candidates["local_group_id"], no_candidates["local_account_id"]),
+                         (first["local_group_id"], first["local_account_id"]))
+        self.assertEqual(account["credentials"], {**original_credentials, "base_url": self.config.upstream_base})
+        self.assertEqual(self.fake.keys, original_keys)
+        self.assertFalse(any(path.startswith("/up-v3/") for _, path, _ in self.fake.mutations()))
+
+    def test_preferred_endpoint_enforcement_rejects_ambiguous_markers_and_bindings(self):
+        self.check()
+        original = self.config.upstream_base
+        config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original)
+        engine = Synchronizer(config, State(config))
+        mapping = engine.state.data["low_cost:openai"]
+        group = next(row for row in engine.target.list_all("/admin/groups") if row["id"] == mapping["local_group_id"])
+        account = engine.target.list_all("/admin/accounts")[0]
+        other_group = {**group, "id": group["id"] + 100}
+        other_account = {**account, "id": account["id"] + 100, "status": "inactive", "schedulable": False}
+        cases = (
+            ("duplicate group", [group, other_group], [account], {}),
+            ("duplicate inactive account", [group], [account, other_account], {}),
+            ("wrong recorded group", [group], [account], {"local_group_id": other_group["id"]}),
+            ("wrong recorded account", [group], [account], {"local_account_id": other_account["id"]}),
+            ("group not bound", [group], [{**account, "group_ids": [other_group["id"]]}], {}),
+            ("no source group ID", [], [account], {"upstream_id": None}),
+        )
+        self.fake.requests.clear()
+        with patch.object(engine, "refresh_account_base_url", wraps=engine.refresh_account_base_url) as refresh:
+            for case, groups, accounts, overrides in cases:
+                with self.subTest(case=case), self.assertLogs("sub2api-sync", "WARNING"):
+                    engine.state.data["low_cost:openai"] = {**mapping, **overrides}
+                    report = {"actions": [], "warnings": [], "errors": []}
+                    engine._enforce_upstream_base(groups, accounts, report)
+                    self.assertEqual(report["errors"], [])
+                    self.assertEqual(report["actions"], [])
+                    self.assertEqual([entry["account_id"] for entry in report["warnings"]], [account["id"]])
+            refresh.assert_not_called()
+        self.assertEqual(self.fake.mutations(), [])
+
     def test_failed_key_read_during_failover_preserves_route(self):
         first = self.check()
         previous_groups, previous_accounts = copy.deepcopy(self.fake.local_groups), copy.deepcopy(self.fake.accounts)
@@ -695,6 +836,49 @@ class LowCostTests(unittest.TestCase):
         recovered = self.check("health")
         self.assertEqual(recovered["local_group_id"], first["local_group_id"])
         self.assertEqual((recovered["source_rate"], self.fake.local_groups[-1]["rate_multiplier"]), (.3, .3))
+
+    def test_failed_group_update_does_not_revert_the_written_key_on_domain_migration(self):
+        self.healthy = {7}
+        first = self.check()
+        account = self.fake.accounts[0]
+        first_key = account["credentials"]["api_key"]
+        self.fake.healthy_group_ids = {8}
+        engine = Synchronizer(self.config, State(self.config))
+        request = engine.target.request
+
+        def reject_group_update(method, path, *args, **kwargs):
+            if method == "PUT" and path == f"/admin/groups/{first['local_group_id']}":
+                key = next(key for key in self.fake.keys if key["group_id"] == 8)
+                mapping = State(self.config).data["low_cost:openai"]
+                self.assertEqual(mapping["upstream_id"], 8)
+                self.assertEqual(mapping["local_account_id"], account["id"])
+                self.assertEqual(mapping["key_digest"], hashlib.sha256(key["key"].encode()).hexdigest())
+                self.assertEqual(account["credentials"]["api_key"], key["key"])
+                self.assertNotEqual(key["key"], first_key)
+                raise SyncError("Group update failed")
+            return request(method, path, *args, **kwargs)
+
+        with patch.object(engine.target, "request", side_effect=reject_group_update):
+            selector = LowCostSelector(engine, legacy_rule("low_cost", {"low_cost_enabled": True}))
+            with self.assertRaisesRegex(SyncError, "Group update failed"):
+                selector.reconcile(engine.load_snapshot(), mode="health")
+        group = next(row for row in self.fake.local_groups if row["id"] == first["local_group_id"])
+        self.assertIn("上游分组 #7", group["description"])
+        written_credentials = copy.deepcopy(account["credentials"])
+        original = self.config.upstream_base
+        self.config = replace(self.config, upstream_base=original + "-v2", upstream_identity_base=original)
+        self.healthy.clear()
+        self.fake.requests.clear()
+
+        migrated = self.check("health")
+
+        self.assertEqual((migrated["decision"], migrated["upstream_id"], migrated["errors"]), ("no_candidates", 8, []))
+        self.assertEqual(account["credentials"], {**written_credentials, "base_url": self.config.upstream_base})
+        credential_writes = [(method, path, body) for method, path, body in self.fake.mutations()
+                             if isinstance(body, dict) and "credentials" in body]
+        self.assertEqual(credential_writes, [
+            ("PUT", f"/down/api/v1/admin/accounts/{account['id']}", {"credentials": account["credentials"]})])
+        self.assertFalse(any(path.startswith("/up-v2/") for _, path, _ in self.fake.mutations()))
 
     def test_failed_initial_binding_keeps_resources_and_repairs_on_retry(self):
         self.fake.ignore_account_groups_on_create = True

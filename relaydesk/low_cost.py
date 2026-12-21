@@ -13,8 +13,9 @@ import logging
 from dataclasses import dataclass, field, replace
 
 from provider_ranking import detector_passed, ranked_items
-from sync_sub2api import (PROBE_REFRESH_REASONS, APIError, SyncError, changed_fields, ensure_account_binding, group_label,
-                          progress, retained_models, retention_note, select_usable, with_stats)
+from sync_sub2api import (PROBE_REFRESH_REASONS, APIError, SyncError, account_is_active, changed_fields,
+                          ensure_account_binding, group_label, preferred_upstream_id, progress, retained_models,
+                          retention_note, route_binding_problem, select_usable, with_stats)
 
 from .rules import rule_key, rule_label
 from .scoring import score_candidates
@@ -106,7 +107,7 @@ class StableGroupSelector:
         if row is not None:
             if row.get("platform") != self.platform or (field_name == "notes" and row.get("type") != "apikey"):
                 raise SyncError(f"{self.label}分组的平台或转发类型发生变化")
-            self.mapping[mapping_key] = row["id"]
+            self.mapping.setdefault(mapping_key, row["id"])
         return row
 
     def _preserve(self, group, result, reason, decision):
@@ -119,7 +120,32 @@ class StableGroupSelector:
     def _refresh_billing(self, context, rates, group, account, result):
         """A kept route gains models its channel newly declares and bills at the channel's upstream rate and prices."""
         current_id = self.mapping.get("upstream_id")
+        if type(current_id) is not int:
+            current_id = preferred_upstream_id(group)
         source = context.source_groups.get(current_id)
+        if (self.engine.config.sync_accounts and account_is_active(account)
+                and (account.get("credentials") or {}).get("base_url") != self.engine.config.upstream_base):
+            key_id = (self.mapping.get("keys") or {}).get(str(current_id))
+            digest = self.mapping.get("key_digest")
+            name = (source or {}).get("name")
+            route_label = f"{self.label}：保留路由 {group_label(current_id, name)}" if type(current_id) is int else self.label
+            if self.mapping.get("key_uncertain"):
+                LOG.warning("%s：账号上次凭据更新结果未确认，暂未更新转发账号上游地址", route_label)
+                return
+            if problem := route_binding_problem(account, group, self.mapping):
+                LOG.warning("%s：%s，暂未更新转发账号上游地址", route_label, problem)
+                return
+            try:
+                key = self.engine.refresh_account_base_url(
+                    account, current_id, key_id, digest, route_label, allow_key_name_fallback=not digest)
+            except SyncError as error:
+                result["errors"].append({"upstream_id": current_id, "name": name, "error": f"上游地址更新失败：{error}"})
+                LOG.error("%s：上游地址更新失败：%s", route_label, error)
+            else:
+                if key is not None and not digest:
+                    self.mapping["key_digest"] = hashlib.sha256(key["key"].encode()).hexdigest()
+                    self.mapping.setdefault("keys", {})[str(current_id)] = key["id"]
+                    self.mapping["upstream_id"] = current_id
         if group is None or source is None:
             return  # nothing routed yet, or the upstream no longer lists the channel
         label = group_label(current_id, source.get("name"))
@@ -127,7 +153,7 @@ class StableGroupSelector:
             if source.get("platform") != self.platform:
                 raise SyncError(f"上游分组 {current_id}: 平台发生变化，请人工确认")
             item = context.source_items.get(current_id)
-            added = self.engine.add_declared_models(
+            added = [] if self.mapping.get("key_uncertain") else self.engine.add_declared_models(
                 current_id, item if (item or {}).get("platform") == self.platform else None, group, account,
                 (self.mapping.get("keys") or {}).get(str(current_id)), self.mapping.get("key_digest"),
                 f"{self.label}：保留路由 {label}")
@@ -332,10 +358,21 @@ class StableGroupSelector:
                 **account_desired,
                 "platform": self.platform, "type": "apikey", "credentials": credentials,
                 "group_ids": [group["id"]], "priority": config.priority, "upstream_billing_probe_enabled": False})
-            self.mapping["local_account_id"] = account["id"]
+            self.mapping.pop("key_uncertain", None)
+            self.mapping.update(local_account_id=account["id"], upstream_id=group_id, key_digest=digest)
             self.state.save()
         elif account_patch:
+            key_changing = "credentials" in account_patch and self.mapping.get("key_digest") != digest
+            if key_changing:
+                self.mapping["key_uncertain"] = True
+                self.state.save()
             engine.target.request("PUT", f"/admin/accounts/{account['id']}", account_patch)
+            if "credentials" in account_patch:
+                self.mapping.pop("key_uncertain", None)
+                self.mapping.update(local_account_id=account["id"], upstream_id=group_id, key_digest=digest)
+                self.state.save()
+                if old_credentials.get("base_url") != config.upstream_base:
+                    engine.endpoints_updated += 1
             engine.concurrency_fixed += "concurrency" in account_patch
         ensure_account_binding(engine.target, account, group["id"], self.label)
         if account.get("schedulable") is not True:
@@ -348,7 +385,8 @@ class StableGroupSelector:
         self.mapping.pop("baseline_rate", None)
         if group_id != current_id:
             self.mapping.pop("model_missing_since", None)  # retention belongs to the channel it was observed on
-        self.mapping.update(upstream_id=group_id, name=name, source_name=selected.source["name"],
+        self.mapping.update(local_group_id=group["id"], local_account_id=account["id"],
+                            upstream_id=group_id, name=name, source_name=selected.source["name"],
                             source_rate=selected.source_rate, local_rate=selected.local_rate, models=selected.models,
                             key_digest=digest, status="active", reason="healthy_models", provider_rank=selected.provider_rank,
                             model_pricing_synced=bool(desired.get("model_pricing")), **plan.details.get(group_id, {}))
@@ -359,7 +397,7 @@ class StableGroupSelector:
         return self._result(result, decision)
 
     def _result(self, result, decision):
-        public = {key: value for key, value in self.mapping.items() if key not in {"key_digest", "keys"}}
+        public = {key: value for key, value in self.mapping.items() if key not in {"key_digest", "keys", "key_uncertain"}}
         key_ids = sorted(set(self.mapping.get("keys", {}).values()))
         return {**result, **public, "decision": decision, "retained_keys": len(key_ids), "retained_key_ids": key_ids,
                 "strategy": self.strategy, "platform": self.platform, "label": self.label}

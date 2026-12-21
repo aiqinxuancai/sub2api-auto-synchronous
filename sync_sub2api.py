@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -45,6 +46,7 @@ DEFAULT_PROVIDERS_MIN_GROUPS = 10
 # A routed model the hall stops declaring stays allowed this long. The hall's model list can briefly
 # leave out a model the channel still serves; dropping it at once cuts users off until the next run.
 MODEL_RETENTION_SECONDS = 6 * 3600
+UNCONFIRMED_ENDPOINT_KEY = "转发账号上游地址仍为旧域名，但无法确认当前上游 Key，暂未更新"
 
 
 def progress(step: str, done: int | None = None, total: int | None = None) -> None:
@@ -77,6 +79,8 @@ class APIError(SyncError):
         hint = ""
         if self.key_creation_limited and self.code == "API_KEY_COUNT_EXCEEDED":
             hint = "；上游 Key 数量已达上限，保留已有 Key，继续同步可复用 Key 的分组"
+        elif status == 409 and method == "POST" and path.split("?")[0] == "/admin/groups" and self.code == "GROUP_EXISTS":
+            hint = "；本地已存在同名分组（若只是更换了同一上游站点的域名，请在「连接配置」中沿用原站点身份，避免重建重复分组）"
         elif status == 403:
             hint = "；请检查管理密钥的分组、账号权限，自动创建分组可能需要全权访问"
         elif status == 429:
@@ -111,14 +115,65 @@ def scaled_rate(value: Any, factor: Decimal) -> float:
 
 
 def normalize_base(value: str, name: str) -> tuple[str, str]:
+    invalid = f"{name} 必须是 http(s) 站点地址，不带账号、查询参数或片段"
+    if not isinstance(value, str):
+        raise SyncError(invalid)
     value = value.rstrip("/")
-    parsed = urllib.parse.urlsplit(value)
-    if (parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username
-            or parsed.password or parsed.query or parsed.fragment):
-        raise SyncError(f"{name} 必须是 http(s) 站点地址，不带账号、查询参数或片段")
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        raise SyncError(invalid) from None
+    if (parsed.scheme not in {"http", "https"} or not host or port == 0 or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment):
+        raise SyncError(invalid)
     if value.endswith("/api/v1"):
         return value[:-7], value
     return value, value + "/api/v1"
+
+
+def canonical_endpoint(api_url: str) -> tuple[str, str, int, str]:
+    parsed = urllib.parse.urlsplit(api_url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if host:
+        try:
+            host = ipaddress.ip_address(host).compressed
+        except ValueError:
+            pass
+    return scheme, host, parsed.port or (443 if scheme == "https" else 80), parsed.path.rstrip("/")
+
+
+def _config_token_digest(access_token: str, refresh_token: str) -> str:
+    return hashlib.sha256(f"{access_token}|{refresh_token}".encode()).hexdigest() if access_token or refresh_token else ""
+
+
+def _profile_id(upstream_base: str, upstream_email: str, target_base: str) -> str:
+    return hashlib.sha256("|".join((upstream_base, upstream_email, target_base)).encode()).hexdigest()[:16]
+
+
+def _read_matching_profile(path: Path, identity: dict[str, str]) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if (isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1
+            and data.get("identity") == identity and isinstance(data.get("sessions"), dict)
+            and isinstance(data.get("groups"), dict)):
+        return data
+    return None
+
+
+def _profile_has_routes(data: dict[str, Any]) -> bool:
+    groups = data.get("groups")
+    if isinstance(groups, dict) and any(
+            isinstance(entry, dict) and (entry.get("local_group_id") or entry.get("local_account_id")
+                                         or entry.get("upstream_key_id"))
+            for entry in groups.values()):
+        return True
+    return any(key.startswith(("low_cost", "best_source")) and isinstance(entry, dict)
+               and (entry.get("local_group_id") or entry.get("local_account_id") or entry.get("upstream_id"))
+               for key, entry in data.items())
 
 
 DEFAULT_ACCOUNT_CONCURRENCY = 100
@@ -188,18 +243,34 @@ class Config:
     disable_unavailable: bool = False  # Legacy setting, ignored: synchronization never disables routes.
     request_interval: float = 1.1
     rate_limit_retries: int = 2
+    upstream_identity_base: str = ""
     upstream_api: str = field(init=False)
     target_api: str = field(init=False)
+    upstream_identity_api: str = field(init=False)
 
     @property
     def sync_platforms(self) -> set[str]:
         return set(self.sync_limits)
 
+    @property
+    def effective_upstream_identity_base(self) -> str:
+        return self.upstream_identity_base or self.upstream_base
+
     def __post_init__(self) -> None:
         self.upstream_base, self.upstream_api = normalize_base(
             self.upstream_base, "UPSTREAM_BASE_URL")
         self.target_base, self.target_api = normalize_base(self.target_base, "TARGET_BASE_URL")
-        if self.upstream_api == self.target_api:
+        if not isinstance(self.upstream_identity_base, str):
+            raise SyncError("UPSTREAM_IDENTITY_BASE_URL 必须为文本")
+        self.upstream_identity_base = self.upstream_identity_base.strip()
+        self.upstream_identity_api = self.upstream_api
+        if self.upstream_identity_base:
+            self.upstream_identity_base, self.upstream_identity_api = normalize_base(
+                self.upstream_identity_base, "UPSTREAM_IDENTITY_BASE_URL")
+            if self.upstream_identity_base == self.upstream_base:
+                self.upstream_identity_base = ""
+        target_endpoint = canonical_endpoint(self.target_api)
+        if target_endpoint in {canonical_endpoint(self.upstream_api), canonical_endpoint(self.upstream_identity_api)}:
             raise SyncError("上游与目标站点不能相同")
         if len(self.prefix) > 50:
             raise SyncError("GROUP_NAME_PREFIX 不能超过 50 个字符")
@@ -218,9 +289,38 @@ class Config:
 
     @classmethod
     def from_web(cls, values: dict[str, Any], directory: Path) -> Config:
-        identity = "|".join([values["upstream_base"].rstrip("/"), values["upstream_email"],
-                             values["target_base"].rstrip("/")])
-        profile = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        upstream_base, upstream_api = normalize_base(values["upstream_base"], "UPSTREAM_BASE_URL")
+        raw_identity = values.get("upstream_identity_base", "")
+        if not isinstance(raw_identity, str):
+            raise SyncError("UPSTREAM_IDENTITY_BASE_URL 必须为文本")
+        raw_identity = raw_identity.strip()
+        identity_base, identity_api = (normalize_base(raw_identity, "UPSTREAM_IDENTITY_BASE_URL")
+                                       if raw_identity else (upstream_base, upstream_api))
+        target_base, target_api = normalize_base(values["target_base"], "TARGET_BASE_URL")
+        email = values.get("upstream_email", "")
+        if not isinstance(email, str):
+            raise SyncError("UPSTREAM_EMAIL 必须为文本")
+        profile = _profile_id(identity_base, email, target_base)
+        profiles = directory / "profiles"
+        canonical_path = profiles / profile / "state.json"
+        identity = {"upstream_api": identity_api, "upstream_email": email, "target_api": target_api}
+        canonical_data = _read_matching_profile(canonical_path, identity) if canonical_path.exists() else None
+        if not canonical_path.exists() or (canonical_data is not None and not _profile_has_routes(canonical_data)):
+            # An older Web/CLI could hash either configured URL with its /api/v1 suffix.
+            # Keep finding that profile after a normalized save or same-site domain move.
+            legacy_ids = []
+            if not raw_identity:
+                legacy_ids.append(_profile_id(values["upstream_base"].rstrip("/"), email,
+                                              values["target_base"].rstrip("/")))
+            legacy_ids.extend(_profile_id(base, email, target) for base, target in (
+                (identity_api, target_base), (identity_base, target_api), (identity_api, target_api)))
+            for legacy in dict.fromkeys(legacy_ids):
+                if legacy == profile:
+                    continue
+                legacy_data = _read_matching_profile(profiles / legacy / "state.json", identity)
+                if legacy_data is not None and (not canonical_path.exists() or _profile_has_routes(legacy_data)):
+                    profile = legacy
+                    break
         return cls(
             upstream_base=values["upstream_base"], target_base=values["target_base"],
             upstream_email=values["upstream_email"], upstream_password=values["upstream_password"],
@@ -236,11 +336,12 @@ class Config:
             prefix=values["prefix"], rate_factor=Decimal(str(values["rate_factor"])),
             sync_accounts=values["sync_accounts"], auto_create_keys=values["auto_create_keys"],
             concurrency=account_concurrency(values), priority=values["priority"], timeout=values["timeout"],
-            dry_run=False, state_file=directory / "profiles" / profile / "state.json",
-            report_file=directory / "profiles" / profile / "report.json",
+            dry_run=False, state_file=profiles / profile / "state.json",
+            report_file=profiles / profile / "report.json",
             providers_path=values["providers_path"], max_new_keys=values["max_new_keys"],
             providers_min_groups=values.get("providers_min_groups", DEFAULT_PROVIDERS_MIN_GROUPS),
             disable_unavailable=values["disable_unavailable"], request_interval=values["request_interval"],
+            upstream_identity_base=raw_identity,
         )
 
     def has_target_auth(self) -> bool:
@@ -275,7 +376,7 @@ def write_private_json(path: Path, value: Any) -> None:
 class State:
     def __init__(self, config: Config):
         self.path = config.state_file
-        identity = {"upstream_api": config.upstream_api,
+        identity = {"upstream_api": config.upstream_identity_api,
                     "upstream_email": config.upstream_email, "target_api": config.target_api}
         self.data: dict[str, Any] = {
             "version": 1, "identity": identity, "sessions": {}, "groups": {}}
@@ -337,11 +438,23 @@ class Client:
         self.password = getattr(config, role + "_password")
         self.admin_key = config.target_admin_api_key if role == "target" else ""
         self.opener = urllib.request.build_opener(NoRedirect())
+        access_token = getattr(config, role + "_access_token")
+        refresh_token = getattr(config, role + "_refresh_token")
+        self._configured_token_digest = _config_token_digest(access_token, refresh_token)
         stored = state.data["sessions"].get(role, {})
-        if stored.get("api_url") != self.api or stored.get("email") != self.email:
+        stored_api = stored.get("api_url")
+        if role == "upstream":
+            matching_api = (stored_api in {self.api, config.upstream_identity_api}
+                            or stored.get("identity_api") == config.upstream_identity_api)
+        else:
+            matching_api = stored_api == self.api
+        if not matching_api or stored.get("email") != self.email:
             stored = {}
-        self.access_token = stored.get("access_token") or getattr(config, role + "_access_token")
-        self.refresh_token = stored.get("refresh_token") or getattr(config, role + "_refresh_token")
+        if (self._configured_token_digest and "config_token_digest" in stored
+                and stored["config_token_digest"] != self._configured_token_digest):
+            stored = {}
+        self.access_token = stored.get("access_token") or access_token
+        self.refresh_token = stored.get("refresh_token") or refresh_token
         self.server_time = datetime.now(timezone.utc)
         self.last_request_at = 0.0
         self.idempotency_key = ""
@@ -414,11 +527,15 @@ class Client:
             raise SyncError(f"{self.role}: 登录接口没有返回 access_token")
         self.access_token = data["access_token"]
         self.refresh_token = data.get("refresh_token", self.refresh_token)
-        self.state.data["sessions"][self.role] = {
+        session = {
             "api_url": self.api, "email": self.email, "access_token": self.access_token,
             "refresh_token": self.refresh_token,
             "expires_at": time.time() + float(data.get("expires_in", 0)),
+            "config_token_digest": self._configured_token_digest,
         }
+        if self.role == "upstream":
+            session["identity_api"] = self.config.upstream_identity_api
+        self.state.data["sessions"][self.role] = session
         self.state.save()
 
     def authenticate(self) -> None:
@@ -784,12 +901,38 @@ ACCOUNT_RESULTS = {"created": "已新建", "updated": "已更新", "unchanged": 
                    "disabled": "未同步"}
 
 
+def account_is_active(account: dict[str, Any] | None) -> bool:
+    return account is not None and (account.get("status") == "active" or account.get("schedulable") is True)
+
+
+def preferred_upstream_id(group: dict[str, Any] | None) -> int | None:
+    match = re.search(r"上游分组 #(\d+)", (group or {}).get("description") or "")
+    return int(match[1]) if match else None
+
+
 def bound_group_ids(account: dict[str, Any]) -> list[int]:
     """Sub2API omits `group_ids`/`groups` entirely when an account has no binding."""
     ids = account.get("group_ids")
     if ids is None and isinstance(account.get("groups"), list):
         ids = [group["id"] for group in account["groups"]]
     return sorted(ids or [])
+
+
+def route_binding_problem(account: dict[str, Any], local_group: dict[str, Any] | None,
+                          mapping: dict[str, Any]) -> str:
+    account_id = mapping.get("local_account_id")
+    if account_id is not None and account_id != account["id"]:
+        return "账号 ID 与原映射不一致"
+    if local_group is None:
+        if not (account_id == account["id"] and mapping.get("key_digest")):
+            return "找不到对应的本地管理分组"
+        return ""
+    group_id = mapping.get("local_group_id")
+    if group_id is not None and group_id != local_group["id"]:
+        return "分组 ID 与原映射不一致"
+    if local_group["id"] not in bound_group_ids(account):
+        return "账号未绑定对应的本地分组"
+    return ""
 
 
 def ensure_account_binding(client: "Client", account: dict[str, Any], local_group_id: int,
@@ -886,12 +1029,16 @@ class Synchronizer:
         self.upstream = Client(config, state, "upstream")
         self.target = Client(config, state, "target")
         self.source_id = hashlib.sha256(
-            (config.upstream_api + "|" + config.upstream_email).encode()).hexdigest()[:12]
+            (config.upstream_identity_api + "|" + config.upstream_email).encode()).hexdigest()[:12]
+        self._ordinary_marker = re.compile(r"\[sub2api-sync:" + re.escape(self.source_id) + r":(\d+)\]")
+        self._preferred_marker = re.compile(
+            r"\[sub2api-(lowcost|bestsource):" + re.escape(self.source_id) + r":([a-z0-9_-]+)\]")
         self.target_id = hashlib.sha256(config.target_api.encode()).hexdigest()[:12]
         self.new_keys = 0
         self.reused_keys = 0
         self.surplus_deactivated = 0
         self.concurrency_fixed = 0
+        self.endpoints_updated = 0
         self.pricing_updated = 0
         self.billing_refreshed = 0  # preserved routes whose rate or prices followed the upstream
         self.models_added = 0  # models newly declared upstream and added to preserved routes
@@ -969,6 +1116,20 @@ class Synchronizer:
         self.pricing_updated += "model_pricing" in refresh.group_fields
         self.billing_refreshed += refresh.changed
 
+    def _read_key_secret(self, key: dict[str, Any]) -> str | None:
+        secret = key.get("key")
+        if not isinstance(secret, str) or not secret or "*" in secret or "..." in secret:
+            key_id = key["id"]
+            fetched = self.upstream.request("GET", f"/keys/{key_id}")
+            if isinstance(fetched, dict):
+                if fetched.get("id", key_id) != key_id:
+                    return None
+                key.update(fetched)
+            secret = key.get("key")
+        if isinstance(secret, str) and secret and "*" not in secret and "..." not in secret:
+            return secret
+        return None
+
     def _route_key(self, group_id: int, key_id: Any, digest: Any) -> dict[str, Any] | None:
         """The upstream Key a kept route already uses, read without creating or rebinding any Key."""
         if type(key_id) is not int or not isinstance(digest, str):
@@ -978,14 +1139,51 @@ class Synchronizer:
         key = next((item for item in self.keys if item.get("id") == key_id), None)
         if key is None or not self._key_is_usable(key, group_id):
             return None
-        if not isinstance(key.get("key"), str) or not key["key"] or "*" in key["key"] or "..." in key["key"]:
-            fetched = self.upstream.request("GET", f"/keys/{key_id}")
-            if isinstance(fetched, dict):
-                key.update(fetched)
-        secret = key.get("key")
-        if (not isinstance(secret, str) or not secret or "*" in secret or "..." in secret
+        secret = self._read_key_secret(key)
+        if (secret is None or not self._key_is_usable(key, group_id)
                 or hashlib.sha256(secret.encode()).hexdigest() != digest):
             return None
+        return key
+
+    def refresh_account_base_url(self, account: dict[str, Any] | None, group_id: int | None,
+                                 key_id: Any, digest: Any, label: str, *,
+                                 allow_key_name_fallback: bool = False) -> dict[str, Any] | None:
+        """Update a forwarding endpoint using a Key confirmed by read-only upstream requests."""
+        if (account is None or account.get("type") != "apikey" or self.config.dry_run
+                or not self.config.sync_accounts):
+            return None
+        old_base = (account.get("credentials") or {}).get("base_url")
+        if old_base == self.config.upstream_base:
+            return None
+        key = None
+        reason = UNCONFIRMED_ENDPOINT_KEY
+        if type(group_id) is int:
+            key = self._route_key(group_id, key_id, digest)
+            if key is None and allow_key_name_fallback and not digest:
+                if self.keys is None:
+                    self.keys = self.upstream.list_all("/keys")
+                if type(key_id) is int:
+                    candidate = next((item for item in self.keys if item.get("id") == key_id), None)
+                else:
+                    name = self._key_name(group_id)
+                    candidates = [item for item in self.keys
+                                  if item.get("name") == name and self._key_is_usable(item, group_id)]
+                    candidate = candidates[0] if len(candidates) == 1 else None
+                    if len(candidates) > 1:
+                        reason += "（存在多个可用的同名 Key）"
+                if (candidate is not None and self._key_is_usable(candidate, group_id)
+                        and self._read_key_secret(candidate) is not None and self._key_is_usable(candidate, group_id)):
+                    key = candidate
+        if key is None:
+            LOG.warning("%s：%s", label, reason)
+            return None
+        credentials = dict(account.get("credentials") or {})
+        credentials.update(base_url=self.config.upstream_base, api_key=key["key"])
+        self.target.request("PUT", f"/admin/accounts/{account['id']}", {"credentials": credentials})
+        credentials.pop("api_key", None)
+        account["credentials"] = credentials
+        self.endpoints_updated += 1
+        LOG.info("%s：转发账号上游地址 %s → %s", label, old_base or "未设置", self.config.upstream_base)
         return key
 
     def add_declared_models(self, group_id: int, item: dict[str, Any] | None, group: dict[str, Any] | None,
@@ -1003,7 +1201,11 @@ class Synchronizer:
         if not added or self.config.dry_run:
             return added
         if self.config.sync_accounts:
-            if account is None:
+            if not account_is_active(account):
+                return []
+            notes = account.get("notes") or ""
+            if len(set(self._ordinary_marker.findall(notes))) + len(set(self._preferred_marker.findall(notes))) > 1:
+                LOG.warning("%s：账号包含多个来源标记，暂不补充模型或更新上游地址", label)
                 return []
             credentials = dict(account.get("credentials") or {})
             mapping = credentials.get("model_mapping")
@@ -1012,9 +1214,12 @@ class Synchronizer:
                 if key is None:
                     LOG.info("%s：上游新增模型 %s，但无法确认当前使用的 Key，暂不补充", label, "、".join(added))
                     return []
-                credentials.update(base_url=credentials.get("base_url") or self.config.upstream_base,
+                old_base = credentials.get("base_url")
+                credentials.update(base_url=self.config.upstream_base,
                                    api_key=key["key"], model_mapping={**mapping, **{model: model for model in added}})
                 self.target.request("PUT", f"/admin/accounts/{account['id']}", {"credentials": credentials})
+                if old_base and old_base != self.config.upstream_base:
+                    self.endpoints_updated += 1
                 credentials.pop("api_key")
                 account["credentials"] = credentials
         updated = {"enabled": allowlist.get("enabled", True), "models": sorted(set(current) | set(added))}
@@ -1048,10 +1253,9 @@ class Synchronizer:
 
     def _discover(self, local: list[dict[str, Any]], field_name: str,
                   mapping_name: str) -> dict[int, dict[str, Any]]:
-        pattern = re.compile(r"\[sub2api-sync:" + re.escape(self.source_id) + r":(\d+)\]")
         discovered: dict[int, dict[str, Any]] = {}
         for item in local:
-            match = pattern.search(item.get(field_name) or "")
+            match = self._ordinary_marker.search(item.get(field_name) or "")
             if match:
                 group_id = int(match[1])
                 if group_id in discovered:
@@ -1069,8 +1273,16 @@ class Synchronizer:
     def _route_is_active(group: dict[str, Any] | None, account: dict[str, Any] | None) -> bool:
         if group is not None and group.get("status") == "active":
             return True
-        return (account is not None and account.get("status") == "active"
-                and account.get("schedulable") is not False)
+        return account_is_active(account)
+
+    @staticmethod
+    def _index_markers(rows: list[dict[str, Any]], field_name: str,
+                       pattern: re.Pattern[str]) -> dict[tuple[str, ...], list[dict[str, Any]]]:
+        indexed: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+        for row in rows:
+            for marker in {match.groups() for match in pattern.finditer(row.get(field_name) or "")}:
+                indexed.setdefault(marker, []).append(row)
+        return indexed
 
     def _key_name(self, group_id: int) -> str:
         return f"sub2api-sync-{self.target_id}-g{group_id}"
@@ -1143,22 +1355,14 @@ class Synchronizer:
         reserved_group_ids: set[int] = set(selected_ids) | set(extra_reserved_group_ids)
         reserved_key_ids: set[int] = {key_id for key_id in extra_reserved_key_ids if type(key_id) is int}
         # Reserve every active preferred route (including paused/removed rules still routing on target).
-        preferred_pattern = re.compile(
-            r"\[sub2api-(lowcost|bestsource):" + re.escape(self.source_id) + r":([a-z0-9_-]+)\]")
-        preferred_groups: dict[tuple[str, str], dict[str, Any]] = {}
-        preferred_accounts: dict[tuple[str, str], dict[str, Any]] = {}
-        for row in local_groups:
-            match = preferred_pattern.search(row.get("description") or "")
-            if match:
-                preferred_groups[(match[1], match[2])] = row
-                if row.get("status") == "active":
-                    ref = re.search(r"上游分组 #(\d+)", row.get("description") or "")
-                    if ref:
-                        reserved_group_ids.add(int(ref[1]))
-        for row in local_accounts:
-            match = preferred_pattern.search(row.get("notes") or "")
-            if match:
-                preferred_accounts[(match[1], match[2])] = row
+        preferred_groups = self._index_markers(local_groups, "description", self._preferred_marker)
+        preferred_accounts = self._index_markers(local_accounts, "notes", self._preferred_marker)
+        for marker, rows in preferred_groups.items():
+            has_active_account = any(account_is_active(row) for row in preferred_accounts.get(marker, ()))
+            for group in rows:
+                if (has_active_account or self._route_is_active(group, None)) and (
+                        group_id := preferred_upstream_id(group)) is not None:
+                    reserved_group_ids.add(group_id)
         groups_by_local_id = {row["id"]: row for row in local_groups if "id" in row}
         accounts_by_local_id = {row["id"]: row for row in local_accounts if "id" in row}
         for state_key, mapping in self.state.data.items():
@@ -1167,12 +1371,17 @@ class Synchronizer:
                 continue
             tag = "lowcost" if strategy == "low_cost" else "bestsource"
             platform = rest[0] if rest else "openai"
-            local_group = preferred_groups.get((tag, platform)) or groups_by_local_id.get(mapping.get("local_group_id"))
-            local_account = (preferred_accounts.get((tag, platform))
-                             or accounts_by_local_id.get(mapping.get("local_account_id")))
-            active = (self._route_is_active(local_group, local_account)
-                      if (local_group is not None or local_account is not None)
-                      else mapping.get("status") == "active")
+            local_groups_for_rule = list(preferred_groups.get((tag, platform), ()))
+            local_accounts_for_rule = list(preferred_accounts.get((tag, platform), ()))
+            if group := groups_by_local_id.get(mapping.get("local_group_id")):
+                local_groups_for_rule.append(group)
+            if account := accounts_by_local_id.get(mapping.get("local_account_id")):
+                local_accounts_for_rule.append(account)
+            if local_groups_for_rule or local_accounts_for_rule:
+                active = (any(self._route_is_active(group, None) for group in local_groups_for_rule)
+                          or any(account_is_active(account) for account in local_accounts_for_rule))
+            else:
+                active = mapping.get("status") == "active"
             uid = mapping.get("upstream_id")
             if active and type(uid) is int:
                 reserved_group_ids.add(uid)
@@ -1344,8 +1553,7 @@ class Synchronizer:
                           account: dict[str, Any] | None, *, reason: str,
                           report: dict[str, Any]) -> bool:
         group_active = group is not None and group.get("status") == "active"
-        account_active = account is not None and (
-            account.get("status") == "active" or account.get("schedulable") is True)
+        account_active = account_is_active(account)
         if not group_active and not account_active:
             return True
         if self.config.dry_run:
@@ -1415,6 +1623,99 @@ class Synchronizer:
                                       "from": current, "to": wanted})
             LOG.info("账号 %s 并发 %s → %d", group_label(account["id"], account.get("name")), current, wanted)
 
+    def _enforce_upstream_base(self, local_groups: list[dict[str, Any]], accounts: list[dict[str, Any]],
+                               report: dict[str, Any]) -> None:
+        ordinary_groups = self._index_markers(local_groups, "description", self._ordinary_marker)
+        ordinary_accounts = self._index_markers(accounts, "notes", self._ordinary_marker)
+        preferred_groups = self._index_markers(local_groups, "description", self._preferred_marker)
+        preferred_accounts = self._index_markers(accounts, "notes", self._preferred_marker)
+        groups_by_id = {group["id"]: group for group in local_groups}
+        changed = False
+        for account in accounts:
+            old_base = (account.get("credentials") or {}).get("base_url")
+            if (not account_is_active(account) or account.get("type") != "apikey"
+                    or old_base == self.config.upstream_base):
+                continue
+            notes = account.get("notes") or ""
+            ordinary = self._ordinary_marker.search(notes)
+            if ordinary:
+                group_id = int(ordinary[1])
+                if self.config.group_ids and group_id not in self.config.group_ids:
+                    continue
+                marker = ordinary.groups()
+                group_matches = ordinary_groups.get(marker, ())
+                account_matches = ordinary_accounts.get(marker, ())
+                mappings = self.state.data["groups"]
+                mapping_id = str(group_id)
+                mapping = mappings.get(mapping_id, {})
+                local_group = group_matches[0] if group_matches else groups_by_id.get(mapping.get("local_group_id"))
+                key_id = mapping.get("upstream_key_id")
+            elif preferred := self._preferred_marker.search(notes):
+                marker = preferred.groups()
+                tag, platform = marker
+                group_matches = preferred_groups.get(marker, ())
+                account_matches = preferred_accounts.get(marker, ())
+                local_group = group_matches[0] if group_matches else None
+                strategy = "low_cost" if tag == "lowcost" else "best_source"
+                mappings = self.state.data
+                mapping_id = f"{strategy}:{platform}"
+                if mapping_id not in mappings and platform == "openai" and strategy in mappings:
+                    mapping_id = strategy
+                mapping = mappings.get(mapping_id, {})
+                group_id = mapping.get("upstream_id")
+                if type(group_id) is not int:
+                    group_id = preferred_upstream_id(local_group)
+                key_id = (mapping.get("keys") or {}).get(str(group_id))
+            else:
+                continue
+            account_id = account["id"]
+            label = f"账号 {group_label(account_id, account.get('name'))}"
+            if len(group_matches) > 1 or len(account_matches) > 1:
+                problem = "存在重复来源标记"
+            elif len(set(self._ordinary_marker.findall(notes))) + len(set(self._preferred_marker.findall(notes))) > 1:
+                problem = "账号包含多个来源标记"
+            elif mapping.get("key_uncertain"):
+                problem = "账号上次凭据更新结果未确认"
+            elif not ordinary and local_group is None and type(group_id) is not int:
+                problem = "找不到优选分组及已记录的上游分组"
+            else:
+                problem = route_binding_problem(account, local_group, mapping)
+            if problem:
+                warning = f"{label}：{problem}，暂未更新转发账号上游地址"
+                LOG.warning("%s", warning)
+                report["warnings"].append({"account_id": account_id, "warning": warning})
+                continue
+            digest = mapping.get("key_digest")
+            try:
+                key = self.refresh_account_base_url(account, group_id, key_id, digest, label,
+                                                    allow_key_name_fallback=not digest)
+            except SyncError as error:
+                message = f"{label} 上游地址更新失败：{error}"
+                report["errors"].append({"account_id": account_id, "error": message})
+                LOG.error("%s", message)
+                if isinstance(error, APIError) and error.status in {401, 403, 429}:
+                    break
+                continue
+            if key is None:
+                report["warnings"].append({"account_id": account_id, "warning": f"{label}：{UNCONFIRMED_ENDPOINT_KEY}"})
+                continue
+            report["actions"].append({"action": "update_upstream_base", "account_id": account_id,
+                                      "from": old_base, "to": self.config.upstream_base})
+            if not digest:
+                mapping = mappings.setdefault(mapping_id, {})
+                mapping["key_digest"] = hashlib.sha256(key["key"].encode()).hexdigest()
+                mapping.setdefault("local_account_id", account_id)
+                if ordinary:
+                    mapping["upstream_key_id"] = key["id"]
+                else:
+                    mapping.setdefault("keys", {})[str(group_id)] = key["id"]
+                    mapping["upstream_id"] = group_id
+                    if local_group is not None:
+                        mapping.setdefault("local_group_id", local_group["id"])
+                changed = True
+        if changed:
+            self.state.save()
+
     def _audit_bindings(self, local_groups: list[dict[str, Any]], accounts: list[dict[str, Any]],
                         report: dict[str, Any]) -> None:
         """Report missing usable bindings without changing any group's routing status."""
@@ -1459,8 +1760,11 @@ class Synchronizer:
                     raise SyncError(f"上游分组 {group_id}: 平台发生变化，请人工确认映射")
                 item = items.get(group_id)
                 added = []
+                moving = (account is not None and (account.get("credentials") or {}).get("base_url")
+                          != self.config.upstream_base)
                 if (item is not None and item.get("platform") == group.get("platform")
-                        and group.get("platform") not in retiring_platforms):
+                        and group.get("platform") not in retiring_platforms
+                        and (not moving or not route_binding_problem(account, group, mapping))):
                     added = self.add_declared_models(group_id, item, group, account, mapping.get("upstream_key_id"),
                                                      mapping.get("key_digest"), label)
                 if added:
@@ -1540,6 +1844,7 @@ class Synchronizer:
             if patch:
                 self.target.request("PUT", f"/admin/accounts/{account['id']}", patch)
                 self.concurrency_fixed += "concurrency" in patch
+                self.endpoints_updated += existing_credentials.get("base_url") != credentials["base_url"]
                 action = "updated"
             else:
                 action = "unchanged" if local_group_id in bound_group_ids(account) else "rebound"
@@ -1610,6 +1915,8 @@ class Synchronizer:
         report: dict[str, Any] = {
             "at": datetime.now(timezone.utc).isoformat(), "dry_run": self.config.dry_run,
             "source": self.config.upstream_base, "target": self.config.target_base,
+            "source_identity": self.config.effective_upstream_identity_base,
+            "endpoints_updated": self.endpoints_updated,
             "snapshot_generated_at": providers.get("generated_at"),
             "visible_groups": len(groups), "usable_groups": len(selected),
             "usable_models": sum(len(group.models) for group in selected),
@@ -1654,13 +1961,13 @@ class Synchronizer:
         if not self.config.dry_run:
             for group_id, local_group in managed_groups.items():
                 mapping = self.state.data["groups"].setdefault(str(group_id), {})
-                mapping.update({"local_group_id": local_group["id"],
-                                "last_status": local_group.get("status", "pending"),
+                mapping.setdefault("local_group_id", local_group["id"])
+                mapping.update({"last_status": local_group.get("status", "pending"),
                                 "name": local_group.get("name"), "platform": local_group.get("platform"),
                                 "last_rate": local_group.get("rate_multiplier"),
                                 "models": (local_group.get("model_allowlist") or {}).get("models", [])})
                 if group_id in managed_accounts:
-                    mapping["local_account_id"] = managed_accounts[group_id]["id"]
+                    mapping.setdefault("local_account_id", managed_accounts[group_id]["id"])
         self._retain_models(selected, managed_groups, report)
         selected_ids = {group.source["id"] for group in selected}
         reclaimable_platforms = self._surplus_platforms(selected, excluded, source_by_id)
@@ -1672,11 +1979,9 @@ class Synchronizer:
         preserved: list[int] = []  # routes kept as they are; their billing is refreshed after the updates
         # Selection limits this round's updates, never the lifetime of an existing route.
         for group_id in sorted(set(managed_groups) | set(managed_accounts)):
-            if group_id in selected_ids:
+            if group_id in selected_ids or (self.config.group_ids and group_id not in self.config.group_ids):
                 continue
             reason = excluded.get(group_id, "no_longer_accessible")
-            if reason == "group_not_selected":
-                continue  # The explicit ID list is an operational scope, as in the CLI.
             preserved.append(group_id)
             report["actions"].append({"upstream_id": group_id, "action": "preserve", "reason": reason})
             if not self.config.dry_run:
@@ -1810,11 +2115,13 @@ class Synchronizer:
                 except SyncError as error:
                     report["errors"].append({"error": f"分组排序更新失败：{error}"})
         if not self.config.dry_run and self.config.sync_accounts:
-            progress("检查账号并发与分组绑定")
+            progress("检查账号上游地址、并发与分组绑定")
             try:
                 local_groups = self.target.list_all("/admin/groups")
                 accounts = self.target.list_all("/admin/accounts")
                 self._enforce_concurrency(accounts, report)
+                if not halted:
+                    self._enforce_upstream_base(local_groups, accounts, report)
                 self._audit_bindings(local_groups, accounts, report)
             except SyncError as error:
                 report["errors"].append({"error": f"同步后的账号检查失败：{error}"})
@@ -1822,6 +2129,7 @@ class Synchronizer:
         report["reused_upstream_keys"] = self.reused_keys
         report["deactivated_surplus"] = self.surplus_deactivated
         report["concurrency_fixed"] = self.concurrency_fixed
+        report["endpoints_updated"] = self.endpoints_updated
         report["pricing_updated"] = self.pricing_updated
         report["billing_refreshed"] = self.billing_refreshed
         report["models_added"] = self.models_added
@@ -1830,6 +2138,23 @@ class Synchronizer:
                  "预览" if self.config.dry_run else "同步", len(report["errors"]),
                  report["pending"], self.config.report_file)
         return report
+
+
+def _load_cli_config(args: argparse.Namespace) -> Config:
+    from relaydesk.storage import Store
+
+    values = Store(args.data_dir).get("config")
+    if not values:
+        raise SyncError("请先启动 Web 工作台并保存配置，或用 --data-dir 指定已有数据目录")
+    config = Config.from_web(values, args.data_dir.resolve())
+    config.dry_run = not args.apply or args.dry_run or args.inspect_upstream
+    if args.group_id:
+        if any(group_id <= 0 for group_id in args.group_id):
+            raise SyncError("--group-id 必须为正整数")
+        config.group_ids = set(args.group_id)
+    if args.report:
+        config.report_file = args.report.resolve()
+    return config
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1847,41 +2172,39 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        from relaydesk.storage import Store
-        values = Store(args.data_dir).get("config")
-        if not values:
-            raise SyncError("请先启动 Web 工作台并保存配置，或用 --data-dir 指定已有数据目录")
-        config = Config.from_web(values, args.data_dir.resolve())
-        config.dry_run = True
-        if args.apply:
-            config.dry_run = False
-        if args.dry_run or args.inspect_upstream:
-            config.dry_run = True
-        if args.group_id:
-            if any(group_id <= 0 for group_id in args.group_id):
-                raise SyncError("--group-id 必须为正整数")
-            config.group_ids = set(args.group_id)
-        if args.report:
-            config.report_file = args.report.resolve()
+        config = _load_cli_config(args)
         stop = threading.Event()
         def stop_handler(signum, frame):
             LOG.info("收到退出信号，本轮结束后退出")
             stop.set()
         signal.signal(signal.SIGTERM, stop_handler)
         signal.signal(signal.SIGINT, stop_handler)
+        reload_config = False
         while not stop.is_set():
             started = time.monotonic()
             exit_code = 0
             try:
-                with state_lock(config.state_file):
-                    state = State(config)
-                    report = Synchronizer(config, state).cycle(inspect_only=args.inspect_upstream)
-                    exit_code = 1 if report["errors"] else 0
+                if reload_config:
+                    config = _load_cli_config(args)
+                for _ in range(3):
+                    with state_lock(config.state_file):
+                        latest = _load_cli_config(args)
+                        if latest.state_file != config.state_file:
+                            config = latest
+                            continue
+                        config = latest
+                        state = State(config)
+                        report = Synchronizer(config, state).cycle(inspect_only=args.inspect_upstream)
+                        exit_code = 1 if report["errors"] else 0
+                        break
+                else:
+                    raise SyncError("配置连续变更，本轮退出")
             except SyncError as error:
                 LOG.error("%s", error)
                 exit_code = 1
             if not args.daemon:
                 return exit_code
+            reload_config = True
             delay = max(1, config.interval - (time.monotonic() - started))
             LOG.info("下一轮约 %.0f 秒后执行", delay)
             stop.wait(delay)
