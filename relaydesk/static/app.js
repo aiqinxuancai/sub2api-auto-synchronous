@@ -17,7 +17,8 @@ const state = { csrf: '', setup: false, ready: false, page: 'overview', overview
   currentJob: null, batchKey: null, resetRule: null, polling: false, offline: false,
   jobHistory: new Map(), jobsExhausted: false, loadingJobs: false, openCandidates: new Set(),
   openRules: new Set(), stableNameEdited: false, jobLog: { id: null, items: [] },
-  pendingSave: null, stoppingToSave: false, settingsBaseline: null, resetTargetBase: null, usersTargetBase: null };
+  pendingSave: null, stoppingToSave: false, settingsBaseline: null, resetTargetBase: null, usersTargetBase: null,
+  usersTargetEpoch: null, quotaTargetEpoch: null, resetTargetEpoch: null };
 const JOB_PAGE = 100;
 const pages = { overview: '同步概览', settings: '连接配置', members: '成员与额度', logs: '运行日志' };
 const kinds = { sync: '同步可用分组', preview: '同步预览', connect: '连接测试', refresh_users: '刷新成员',
@@ -155,7 +156,9 @@ async function initialize() {
     api('/overview'), api('/groups'), api('/users'), api('/quota'), api('/jobs')]);
   Object.assign(state, { overview, groups: groups.items, users: users.items, quota: quota.rule,
     receipts: quota.receipts, summaries: quota.summaries || [], jobs: jobs.items, ready: true,
-    usersTargetBase: overview.config.target_base });
+    usersTargetBase: overview.config.target_base,
+    usersTargetEpoch: overview.target_epoch || null,
+    quotaTargetEpoch: overview.target_epoch || null });
   for (const job of state.jobs) state.knownJobs.set(job.id, job.status);
   state.jobHistory = new Map(); state.jobsExhausted = jobs.items.length < JOB_PAGE; rememberJobs(jobs.items);
   state.selected = new Set(state.quota.user_ids);
@@ -199,11 +202,17 @@ function renderOverview() {
   if (report.warnings?.length) messages.push(...report.warnings.filter(warning => !report.pending || !/API_KEY_(CREATE_RATE_LIMITED|COUNT_EXCEEDED)/.test(String(warning?.warning || warning))).map(warningText));
   $('#sync-notice').hidden = messages.length === 0;
   $('#sync-notice').textContent = [...new Set(messages)].join(' ');
-  renderUpstreamIdentity(); renderDomainSwitch();
+  renderUpstreamIdentity(); renderTargetIdentity(); renderDomainSwitch();
   renderStable(); renderRunning(); renderActivity(); renderCountdown();
 }
 function identityCounts(candidate) {
   return `${number(candidate.groups, 0)} 个普通分组 · ${number(candidate.stable_groups, 0)} 个优选分组`;
+}
+function targetIdentityCounts(candidate) {
+  const parts = [`${number(candidate.keys, 0)} 个上游 Key`, identityCounts(candidate)];
+  if (candidate.matched_groups > 0) parts.push(`匹配 ${number(candidate.matched_groups, 0)} 个当前本地分组`);
+  if (candidate.upstream_identity_base) parts.push(`原上游 ${candidate.upstream_identity_base}`);
+  return parts.join(' · ');
 }
 function renderUpstreamIdentity() {
   const identity = state.overview.upstream_identity;
@@ -227,6 +236,36 @@ function renderUpstreamIdentity() {
     copy.append(el('strong', '', entry.identity_base), el('p', 'muted', identityCounts(entry)));
     const button = el('button', 'button small', '立即沿用');
     button.type = 'button'; button.dataset.identityBase = entry.identity_base;
+    row.append(copy, button);
+    return row;
+  }));
+}
+function renderTargetIdentity() {
+  const identity = state.overview.target_identity;
+  const candidates = identity?.candidates || [], candidate = candidates[0];
+  const notice = $('#target-identity-notice'), details = $('#target-identity-details');
+  const showNotice = Boolean(!identity?.has_keys && candidate && (
+    candidate.matched_groups > 0 || !identity?.has_routes || state.overview.report?.pending > 0));
+  if (showNotice && notice.hidden) details.open = true;
+  notice.hidden = !showNotice;
+  if (showNotice) {
+    $('#target-identity-notice-site').textContent = `找到原本地站点身份 ${candidate.identity_base}`;
+    $('#target-identity-notice-counts').textContent = targetIdentityCounts(candidate);
+    $('#target-identity-adopt').dataset.targetIdentityBase = candidate.identity_base;
+    if (candidate.upstream_identity_base) $('#target-identity-adopt').dataset.upstreamIdentityBase = candidate.upstream_identity_base;
+    else delete $('#target-identity-adopt').dataset.upstreamIdentityBase;
+  }
+
+  const list = $('#target-identity-candidates'), listKey = JSON.stringify(candidates);
+  if (list.dataset.candidates === listKey) return;
+  list.dataset.candidates = listKey;
+  list.hidden = !candidates.length;
+  list.replaceChildren(...candidates.map(entry => {
+    const row = el('div', 'identity-candidate'), copy = el('div');
+    copy.append(el('strong', '', entry.identity_base), el('p', 'muted', targetIdentityCounts(entry)));
+    const button = el('button', 'button small', '立即沿用');
+    button.type = 'button'; button.dataset.targetIdentityBase = entry.identity_base;
+    if (entry.upstream_identity_base) button.dataset.upstreamIdentityBase = entry.upstream_identity_base;
     row.append(copy, button);
     return row;
   }));
@@ -527,7 +566,7 @@ const ruleFields = {
 const weightFields = [['price', '价格倍率', '适用倍率越低越好，以候选中最便宜者为满分'], ['rating', '用户评分', '大厅星级，5 星为满分'],
   ['popularity', '评价数 / 人气', '近 1 小时使用占比，按对数与候选中最高者比较'], ['cache', '缓存命中率', '50% 为 0 分，100% 为满分'],
   ['latency', '首字延迟', '以候选中最快者为满分'], ['success', '成功率', '近 1 小时，80% 为 0 分，100% 为满分']];
-const settingsFields = () => $$('[name]:not([data-site-mode])', $('#settings-form'));
+const settingsFields = () => $$('[name]:not([data-site-mode]):not([data-target-site-mode])', $('#settings-form'));
 function renderSettings() {
   const fields = settingsFields(), config = state.overview.config;
   state.settingsBaseline = {
@@ -546,10 +585,14 @@ function renderSettings() {
   const note = $('#upstream-identity-note');
   note.hidden = !config.upstream_identity_base;
   note.textContent = config.upstream_identity_base ? `当前沿用原站点身份：${config.upstream_identity_base}（原有分组与成员绑定已保持）` : '';
+  const targetNote = $('#target-identity-note');
+  targetNote.hidden = !config.target_identity_base;
+  targetNote.textContent = config.target_identity_base ? `当前沿用原本地站点身份：${config.target_identity_base}（历史 Key 归属与本地状态已保持）` : '';
   renderPlatformLimits(config.sync_platform_limits || {});
   renderPricePlatforms(config.price_sync_platforms || []);
   $('#stable-rules').replaceChildren(...(config.stable_groups || []).map(rule => ruleCard(rule)));
   $('[data-site-mode][value="same_site"]').checked = true;
+  $('[data-target-site-mode][value="same_site"]').checked = true;
   setSettingsDirty(false); renderAuthModes(); renderRuleState(); renderDomainSwitch();
   for (const side of ['upstream', 'target']) {
     const result = state.overview.connections[side];
@@ -699,6 +742,7 @@ $('#settings-form').addEventListener('invalid', event => {
   const card = event.target.closest('.stable-rule');
   if (card && !card.classList.contains('open')) setRuleOpen(card, true);
   if (event.target.name === 'upstream_identity_base') $('#upstream-identity-details').open = true;
+  if (event.target.name === 'target_identity_base') $('#target-identity-details').open = true;
 }, true);
 function stableDialogChoices() {
   const form = $('#stable-form'), strategy = $('[name="stable-strategy"]:checked', form).value;
@@ -744,18 +788,25 @@ function renderAuthModes() {
   });
 }
 function renderDomainSwitch() {
-  const { config, upstream_identity: identity, stable_groups: stableGroups } = state.overview;
+  const { config, upstream_identity: identity, target_identity: targetIdentity, stable_groups: stableGroups } = state.overview;
   const base = name => $(`[name="${name}"]`).value.replace(/\/+$/, '').replace(/\/api\/v1$/, '');
-  const hasHistory = config.upstream_identity_base || identity?.has_routes || state.groups.length ||
+  const hasUpstreamHistory = config.upstream_identity_base || identity?.has_routes || state.groups.length ||
     stableGroups?.some(entry => entry.status?.local_group_id);
+  const hasTargetHistory = config.target_identity_base || targetIdentity?.has_routes || targetIdentity?.has_keys ||
+    state.groups.length || state.users.length || state.quota?.enabled ||
+    stableGroups?.some(entry => entry.status?.local_group_id);
+  const targetOptions = $('#target-domain-switch');
+  const targetChanged = base('target_base') !== config.target_base;
+  targetOptions.hidden = !state.settingsDirty || !hasTargetHistory || !targetChanged;
+  const targetSameSite = !targetChanged || (!targetOptions.hidden && $('[data-target-site-mode]:checked')?.value === 'same_site');
   const options = $('#upstream-domain-switch');
-  options.hidden = !state.settingsDirty || !hasHistory || base('upstream_base') === config.upstream_base ||
-    $('[name="upstream_email"]').value !== config.upstream_email || base('target_base') !== config.target_base;
+  options.hidden = !state.settingsDirty || !hasUpstreamHistory || base('upstream_base') === config.upstream_base ||
+    $('[name="upstream_email"]').value !== config.upstream_email || !targetSameSite;
 }
 function settingsDraft(side) {
   const result = {};
   for (const control of settingsFields()) {
-    if (side && (!control.name.startsWith(side + '_') || control.name === 'upstream_identity_base')) continue;
+    if (side && (!control.name.startsWith(side + '_') || control.name === `${side}_identity_base`)) continue;
     if (control.type === 'checkbox') result[control.name] = control.checked;
     else if (numericSettings.has(control.name)) result[control.name] = Number(control.value);
     else if (control.name === 'group_ids') {
@@ -771,6 +822,12 @@ function settingsDraft(side) {
       const identityChanged = result.upstream_identity_base.trim() !== (state.overview.config.upstream_identity_base || '');
       if (!identityChanged || mode === 'new_site') result.upstream_site_mode = mode;
       if (!identityChanged) delete result.upstream_identity_base;
+    }
+    if (!$('#target-domain-switch').hidden) {
+      const mode = $('[data-target-site-mode]:checked').value;
+      const identityChanged = result.target_identity_base.trim() !== (state.overview.config.target_identity_base || '');
+      result.target_site_mode = mode;
+      if (!identityChanged) delete result.target_identity_base;
     }
   }
   return result;
@@ -806,7 +863,9 @@ function openStopJobsDialog(activeJobs, pending) {
   if (!dialog.open) dialog.showModal();
 }
 async function saveSettings(patch, message, { identityOnly = false, startRevision = state.settingsRevision } = {}) {
-  const previousTarget = state.overview.config.target_base;
+  const previousConfig = state.overview.config;
+  const previousTarget = previousConfig.target_base;
+  const previousTargetIdentity = previousConfig.target_identity_base || previousTarget;
   let saved;
   try {
     saved = await api('/config', { method: 'PUT', body: patch });
@@ -817,20 +876,33 @@ async function saveSettings(patch, message, { identityOnly = false, startRevisio
     }
     throw error;
   }
+  const previousTargetEpoch = state.overview.target_epoch;
+  const savedTargetIdentity = saved.target_identity_base || saved.target_base;
+  const switchedNewTarget = (previousTargetIdentity !== savedTargetIdentity || patch.target_site_mode === 'new_site') && !identityOnly;
+  const previousRevision = state.overview.config_revision;
   state.overview.config = saved;
-  if (previousTarget !== saved.target_base) {
+  if (switchedNewTarget) {
     state.users = []; state.selected = new Set(); state.usersTargetBase = saved.target_base;
+    if ($('#confirm-dialog').open) $('#confirm-dialog').close();
     renderUsers();
   }
-  const preserveDraft = identityOnly && state.settingsRevision !== startRevision;
-  if (!preserveDraft) renderSettings();
-  else renderUpstreamIdentity();
+  const preserveDraft = () => identityOnly && state.settingsRevision !== startRevision;
   try {
     const [overview, groups, users, quota, jobs] = await Promise.all([
       api('/overview'), api('/groups'), api('/users'), api('/quota'), api('/jobs')]);
     Object.assign(state, { overview, groups: groups.items, users: users.items, quota: quota.rule,
       receipts: quota.receipts, summaries: quota.summaries || [], jobs: jobs.items,
-      usersTargetBase: overview.config.target_base });
+      usersTargetBase: overview.config.target_base,
+      usersTargetEpoch: overview.target_epoch || null });
+    if (state.settingsBaseline && state.settingsBaseline.revision === previousRevision && overview.config_revision) {
+      state.settingsBaseline = {
+        ...state.settingsBaseline,
+        upstream_base: overview.config.upstream_base,
+        upstream_email: overview.config.upstream_email,
+        target_base: overview.config.target_base,
+        revision: overview.config_revision,
+      };
+    }
     rememberJobs(jobs.items);
     for (const job of state.jobs) {
       const terminal = !['queued', 'running'].includes(job.status);
@@ -842,14 +914,20 @@ async function saveSettings(patch, message, { identityOnly = false, startRevisio
         if (callback) callback(job);
       }
     }
-    const targetChanged = previousTarget !== overview.config.target_base;
-    if (targetChanged) state.selected = new Set(state.quota.user_ids);
-    if (!state.settingsDirty && (!identityOnly || state.settingsRevision === startRevision)) renderSettings();
+    const targetEpochChanged = Boolean(previousTargetEpoch && overview.target_epoch && previousTargetEpoch !== overview.target_epoch);
+    if (targetEpochChanged) {
+      state.selected = new Set(state.quota.user_ids);
+      if ($('#confirm-dialog').open) $('#confirm-dialog').close();
+    }
+    if (!preserveDraft() && (!state.settingsDirty || state.settingsRevision === startRevision)) renderSettings();
+    else { renderUpstreamIdentity(); renderTargetIdentity(); }
     renderOverview(); renderGroups(); renderUsers(users.updated); renderJobs();
-    if (targetChanged || !state.quotaDirty) renderQuota();
+    if (targetEpochChanged || !state.quotaDirty) renderQuota();
     toast(message);
     return true;
   } catch (error) {
+    if (!preserveDraft()) renderSettings();
+    else { renderUpstreamIdentity(); renderTargetIdentity(); }
     toast(`配置已保存，但刷新工作台失败：${error.message}`, true);
     return true;
   }
@@ -900,6 +978,26 @@ function adoptUpstreamIdentity(event) {
 }
 $('#identity-adopt').onclick = adoptUpstreamIdentity;
 $('#upstream-identity-candidates').onclick = adoptUpstreamIdentity;
+function adoptTargetIdentity(event) {
+  const button = event.target.closest('button[data-target-identity-base]');
+  if (!button) return;
+  if (state.settingsDirty) {
+    toast('连接配置有未保存的更改，请先保存或放弃更改后再沿用原本地站点身份', true);
+    return;
+  }
+  const { config, config_revision: revision } = state.overview;
+  const patch = {
+    target_identity_base: button.dataset.targetIdentityBase,
+    expected_config: {
+      upstream_base: config.upstream_base, upstream_email: config.upstream_email, target_base: config.target_base,
+      ...(revision ? { revision } : {}),
+    },
+  };
+  if (button.dataset.upstreamIdentityBase) patch.upstream_identity_base = button.dataset.upstreamIdentityBase;
+  action(() => saveSettings(patch, '已沿用原本地站点身份', { identityOnly: true }), button);
+}
+$('#target-identity-adopt').onclick = adoptTargetIdentity;
+$('#target-identity-candidates').onclick = adoptTargetIdentity;
 $$('[data-test]').forEach(button => button.onclick = () => action(async () => {
   const side = button.dataset.test, status = $('#test-' + side + '-result');
   status.textContent = '正在验证凭据与接口权限…';
@@ -976,6 +1074,7 @@ function renderQuota() {
   $('#quota-enabled').checked = rule.enabled; $('#quota-amount').value = rule.amount;
   $('#quota-scope').value = rule.scope; $('#quota-timezone').value = rule.timezone;
   $('#quota-next').textContent = rule.enabled ? `${date(rule.next_run_at, rule.timezone, true)} · ${rule.timezone}` : '尚未启用';
+  state.quotaTargetEpoch = state.overview?.target_epoch || null;
   state.quotaDirty = false; $('#quota-dirty').hidden = true;
 }
 function markQuotaDirty() { state.quotaDirty = true; $('#quota-dirty').hidden = false; }
@@ -987,13 +1086,15 @@ function quotaDraft() {
 }
 $('#quota-form').addEventListener('submit', event => {
   event.preventDefault(); action(async () => {
-    state.quota = await api('/quota', { method: 'PUT', body: quotaDraft() });
+    const body = { ...quotaDraft(), ...(state.quotaTargetEpoch ? { expected_target_epoch: state.quotaTargetEpoch } : {}) };
+    state.quota = await api('/quota', { method: 'PUT', body });
     state.selected = new Set(state.quota.user_ids); renderQuota(); renderSelection();
     toast(state.quota.enabled ? '每月余额重置已启用，下次执行时间已更新' : '重置规则已保存，当前处于关闭状态');
   }, $('button[type="submit"]', $('#quota-form')));
 });
 $('#reset-now').onclick = () => {
-  if (!state.usersTargetBase || state.usersTargetBase !== state.overview.config.target_base) {
+  if (!state.usersTargetBase || state.usersTargetBase !== state.overview.config.target_base ||
+      (state.overview.target_epoch && state.usersTargetEpoch !== state.overview.target_epoch)) {
     toast('本地站点已变更，请先刷新成员列表后再确认重置', true);
     return;
   }
@@ -1004,6 +1105,7 @@ $('#reset-now').onclick = () => {
   state.resetRule = rule;
   state.resetRequestKey = requestKey();
   state.resetTargetBase = state.usersTargetBase;
+  state.resetTargetEpoch = state.usersTargetEpoch;
   const root = $('#reset-review'); root.replaceChildren(el('p', 'muted small', `将${{ all_members: '所有', all_employees: '所有非管理员', selected: '已选择的' }[rule.scope]} ${users.length} 位成员的余额设为`),
     el('div', 'reset-amount', '$ ' + number(rule.amount, 6)), el('p', 'notice', '本次操作直接覆盖当前余额。确认后立即执行，每月自动重置规则另行保存。'));
   for (const user of users.slice(0, 8)) {
@@ -1015,7 +1117,12 @@ $('#reset-now').onclick = () => {
   $('#confirm-dialog').showModal();
 };
 $('#confirm-reset').onclick = () => action(async () => {
-  await runJob('/jobs/reset-balances', { confirm: true, rule: state.resetRule, request_key: state.resetRequestKey, expected_target_base: state.resetTargetBase }); $('#confirm-dialog').close();
+  await runJob('/jobs/reset-balances', {
+    confirm: true, rule: state.resetRule, request_key: state.resetRequestKey,
+    expected_target_base: state.resetTargetBase,
+    ...(state.resetTargetEpoch ? { expected_target_epoch: state.resetTargetEpoch } : {}),
+  });
+  $('#confirm-dialog').close();
 }, $('#confirm-reset'));
 
 function parseCsv(text) {
@@ -1455,11 +1562,23 @@ $('#download-logs').onclick = () => {
 async function refresh() {
   if (!state.ready || state.polling) return; state.polling = true;
   try {
-    const previousTarget = state.overview?.config?.target_base;
+    const previousConfig = state.overview?.config;
+    const previousTarget = previousConfig?.target_base;
+    const previousTargetIdentity = previousConfig ? (previousConfig.target_identity_base || previousTarget) : null;
+    const previousQuotaVersion = state.overview?.quota_rule_version;
+    const previousTargetEpoch = state.overview?.target_epoch;
     const [overview, jobs] = await Promise.all([api('/overview'), api('/jobs')]);
     const targetChanged = Boolean(previousTarget && previousTarget !== overview.config.target_base);
+    const targetIdentityChanged = Boolean(previousTargetIdentity && previousTargetIdentity !== (overview.config.target_identity_base || overview.config.target_base));
+    const quotaVersionChanged = Boolean(previousQuotaVersion && overview.quota_rule_version && previousQuotaVersion !== overview.quota_rule_version);
+    const targetEpochChanged = Boolean(previousTargetEpoch && overview.target_epoch && previousTargetEpoch !== overview.target_epoch);
+    const resetMemberState = targetEpochChanged;
+    const hadOpenReset = $('#confirm-dialog').open;
+    const hadDirtyQuota = state.quotaDirty;
     state.overview = overview; state.jobs = jobs.items; rememberJobs(jobs.items);
-    let reloadGroups = targetChanged, reloadUsers = targetChanged, reloadQuota = targetChanged;
+    let reloadGroups = targetChanged || targetIdentityChanged || targetEpochChanged;
+    let reloadUsers = targetChanged || targetIdentityChanged || quotaVersionChanged || targetEpochChanged;
+    let reloadQuota = targetChanged || targetIdentityChanged || quotaVersionChanged || targetEpochChanged;
     for (const job of state.jobs) {
       const terminal = !['queued', 'running'].includes(job.status);
       const previous = state.knownJobs.get(job.id);
@@ -1481,13 +1600,18 @@ async function refresh() {
     if (reloadGroups) { state.groups = (await api('/groups')).items; renderGroups(); }
     if (reloadUsers) {
       const data = await api('/users'); state.users = data.items; state.usersTargetBase = overview.config.target_base;
-      if (targetChanged) state.selected = new Set();
+      state.usersTargetEpoch = overview.target_epoch || null;
+      if (resetMemberState) state.selected = new Set();
       renderUsers(data.updated);
     }
     if (reloadQuota || state.page === 'logs') {
       const data = await api('/quota'); state.quota = data.rule; state.receipts = data.receipts; state.summaries = data.summaries || [];
-      if (targetChanged) state.selected = new Set(state.quota.user_ids);
-      if (targetChanged || !state.quotaDirty) renderQuota();
+      if (resetMemberState) state.selected = new Set(state.quota.user_ids);
+      if (resetMemberState || !state.quotaDirty) renderQuota();
+    }
+    if (resetMemberState) {
+      if (hadOpenReset) $('#confirm-dialog').close();
+      if (hadOpenReset || hadDirtyQuota) toast('本地站点已切换，成员与重置规则已刷新', true);
     }
     if (!state.settingsDirty && overview.config_revision && state.settingsBaseline?.revision !== overview.config_revision) renderSettings();
     renderOverview(); renderJobs();

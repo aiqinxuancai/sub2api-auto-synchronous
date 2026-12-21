@@ -33,6 +33,7 @@ from .scoring import DEFAULT_WEIGHTS
 
 SECRETS = SECRET_FIELDS
 DEFAULT_UPSTREAM_BASE = "https://upstream.example.com"
+DEFAULT_TARGET_BASE = "http://127.0.0.1:8080"
 GROUP_EXISTS_BACKOFF_MINUTES = 15
 # Platform -> top N to sync (0 = no limit), the user's preferred-group rules, and platforms billed at upstream prices.
 SELECTION_DEFAULTS = {"sync_platform_limits": {"openai": 0}, "stable_groups": [],
@@ -59,7 +60,8 @@ def _normalized_saved_base(value, name):
 def default_settings():
     return {
         **copy.deepcopy(SELECTION_DEFAULTS),
-        "upstream_base": DEFAULT_UPSTREAM_BASE, "upstream_identity_base": "", "target_base": "http://127.0.0.1:8080",
+        "upstream_base": DEFAULT_UPSTREAM_BASE, "upstream_identity_base": "",
+        "target_base": DEFAULT_TARGET_BASE, "target_identity_base": "",
         "upstream_email": "", "target_email": "", **{key: "" for key in SECRETS},
         "upstream_auth_mode": "login", "target_auth_mode": "key",
         "interval_minutes": 30, "prefix": "upstream-", "rate_factor": 1.0, "group_ids": [],
@@ -189,9 +191,12 @@ class Service:
             self._initialize_config()
         values = self.store.get("config")
         had_identity_field = "upstream_identity_base" in values
+        had_target_identity_field = "target_identity_base" in values
         identity_base = values.get("upstream_identity_base", "")
+        target_identity_base = values.get("target_identity_base", "")
         migrated = {key: value for key, value in {**copy.deepcopy(SELECTION_DEFAULTS), **values,
                                                    "upstream_identity_base": identity_base if isinstance(identity_base, str) else "",
+                                                   "target_identity_base": target_identity_base if isinstance(target_identity_base, str) else "",
                                                    "disable_unavailable": False,
                                                    "account_concurrency": account_concurrency(values),
                                                    "providers_min_groups": values.get("providers_min_groups", DEFAULT_PROVIDERS_MIN_GROUPS),
@@ -212,12 +217,41 @@ class Service:
                     if rule["enabled"]:
                         self._schedule_stable_now(key, rule, now)
                 migrated["upstream_identity_base"] = auto_adopted["identity_base"]
+        auto_adopted_target = None
+        if (not had_target_identity_field and not migrated["target_identity_base"]
+                and migrated.get("target_base") != DEFAULT_TARGET_BASE):
+            target_info = self.target_identity_info(migrated)
+            if not target_info["has_keys"]:
+                # Require verified local_group_id overlap on the same upstream identity before auto-adopting;
+                # unverified candidates remain available for explicit one-click recovery in the Web UI.
+                matched = [row for row in target_info["candidates"]
+                           if row["matched_groups"] > 0 and row["keys"] > 0 and not row.get("upstream_identity_base")]
+                if len(matched) == 1:
+                    auto_adopted_target = matched[0]
+            if auto_adopted_target is not None:
+                now = time.time()
+                if migrated.get("sync_enabled"):
+                    self.store.put("sync_schedule", {"next_run": now})
+                for key, rule in self._rules(migrated).items():
+                    if rule["enabled"]:
+                        self._schedule_stable_now(key, rule, now)
+                # Preserve any pending monthly retry saved under the pre-adoption access URL.
+                pending_retry = self.store.get("quota_retry")
+                if (isinstance(pending_retry, dict) and pending_retry.get("target_base")
+                        and _normalized_saved_base(pending_retry["target_base"], "TARGET_BASE_URL")
+                        == _normalized_saved_base(migrated.get("target_base"), "TARGET_BASE_URL")):
+                    self.store.put("quota_retry", {**pending_retry, "target_base": auto_adopted_target["identity_base"]})
+                migrated["target_identity_base"] = auto_adopted_target["identity_base"]
         if migrated != values:
             self.store.put("config", migrated)
         if auto_adopted is not None:
             self.log("INFO", f"升级迁移：检测到 409 重名冲突，已自动沿用原上游站点身份 "
                              f"{auto_adopted['identity_base']}（含 {auto_adopted['groups']} 个普通分组、"
                              f"{auto_adopted['stable_groups']} 个优选分组）")
+        if auto_adopted_target is not None:
+            self.log("INFO", f"升级迁移：检测到本地站点地址变更导致历史 Key 未关联，已自动沿用原本地站点身份 "
+                             f"{auto_adopted_target['identity_base']}（含 {auto_adopted_target['keys']} 个上游 Key、"
+                             f"{auto_adopted_target['groups']} 个普通分组）")
         # Older releases queued removed rules for disabling; retire that work without touching routes.
         for key in self.store.get("stable_retired", []):
             if key not in self._rules(migrated):
@@ -243,6 +277,8 @@ class Service:
             self.store.put("config_revision", secrets.token_hex(8))
         if self.store.get("quota_rule_version") is None:
             self.store.put("quota_rule_version", secrets.token_hex(8))
+        if self.store.get("target_epoch") is None:
+            self.store.put("target_epoch", secrets.token_hex(8))
         for job_id in recoverable:
             payload = self.store.job_payload(job_id)
             self.busy.add(job_id)
@@ -304,9 +340,10 @@ class Service:
         return {**{key: value for key, value in values.items() if key not in SECRETS},
                 "secrets_set": {key: bool(values.get(key)) for key in SECRETS}}
 
-    def merge_config(self, patch):
+    def merge_config(self, patch, *, validate_config=True):
         values = self.store.get("config")
         old_identity = values["upstream_identity_base"]
+        old_target_identity = values.get("target_identity_base", "")
         for key, value in patch.items():
             if key not in values:
                 raise SyncError(f"未知配置项：{key}")
@@ -342,11 +379,12 @@ class Service:
             if type(values[key]) is not bool:
                 raise SyncError(f"{key} 必须为开关值")
         values["disable_unavailable"] = False  # Legacy clients cannot re-enable destructive cleanup.
-        for key in SECRETS | {"upstream_base", "upstream_identity_base", "target_base", "upstream_email", "target_email",
-                              "prefix", "providers_path"}:
+        for key in SECRETS | {"upstream_base", "upstream_identity_base", "target_base", "target_identity_base",
+                              "upstream_email", "target_email", "prefix", "providers_path"}:
             if not isinstance(values[key], str):
                 raise SyncError("地址与凭据必须为文本")
         values["upstream_identity_base"] = values["upstream_identity_base"].strip()
+        values["target_identity_base"] = values["target_identity_base"].strip()
         if not isinstance(values["upstream_auth_mode"], str) or not isinstance(values["target_auth_mode"], str) or values["upstream_auth_mode"] not in {"login", "session"} or values["target_auth_mode"] not in {"key", "login", "session"}:
             raise SyncError("认证方式无效")
         values["rate_factor"] = amount(values["rate_factor"], "倍率系数")
@@ -362,9 +400,30 @@ class Service:
                     and canonical_endpoint(identity_api) == canonical_endpoint(target_api)):
                 # Moving the target to the old upstream URL clears the inherited identity.
                 values["upstream_identity_base"] = ""
-        normalized = self.config(values)
-        values["upstream_base"], values["target_base"] = normalized.upstream_base, normalized.target_base
-        values["upstream_identity_base"] = normalized.upstream_identity_base
+        if old_target_identity and values["target_identity_base"] and "upstream_base" in patch:
+            _, upstream_api = normalize_base(values["upstream_base"], "UPSTREAM_BASE_URL")
+            t_identity_base, t_identity_api = normalize_base(values["target_identity_base"], "TARGET_IDENTITY_BASE_URL")
+            if (t_identity_base == _normalized_saved_base(old_target_identity, "TARGET_IDENTITY_BASE_URL")
+                    and canonical_endpoint(t_identity_api) == canonical_endpoint(upstream_api)):
+                values["target_identity_base"] = ""
+        if validate_config:
+            normalized = self.config(values)
+            values["upstream_base"], values["target_base"] = normalized.upstream_base, normalized.target_base
+            values["upstream_identity_base"] = normalized.upstream_identity_base
+            values["target_identity_base"] = normalized.target_identity_base
+        else:
+            values["upstream_base"], _ = normalize_base(values["upstream_base"], "UPSTREAM_BASE_URL")
+            values["target_base"], _ = normalize_base(values["target_base"], "TARGET_BASE_URL")
+            if values["upstream_identity_base"]:
+                values["upstream_identity_base"], _ = normalize_base(
+                    values["upstream_identity_base"], "UPSTREAM_IDENTITY_BASE_URL")
+                if values["upstream_identity_base"] == values["upstream_base"]:
+                    values["upstream_identity_base"] = ""
+            if values["target_identity_base"]:
+                values["target_identity_base"], _ = normalize_base(
+                    values["target_identity_base"], "TARGET_IDENTITY_BASE_URL")
+                if values["target_identity_base"] == values["target_base"]:
+                    values["target_identity_base"] = ""
         return values
 
     def _active_jobs_locked(self):
@@ -401,7 +460,16 @@ class Service:
             self.store.put("quota_rule_version", version)
         return version
 
-    def _prepare_config_save(self, patch, site_mode, expected, explicit_identity, raw_explicit_identity):
+    def _target_epoch(self):
+        epoch = self.store.get("target_epoch")
+        if not isinstance(epoch, str) or not epoch:
+            epoch = secrets.token_hex(8)
+            self.store.put("target_epoch", epoch)
+        return epoch
+
+    def _prepare_config_save(self, patch, site_mode, target_site_mode, expected,
+                             explicit_identity, raw_explicit_identity,
+                             explicit_target_identity, raw_explicit_target_identity):
         previous = self.store.get("config")
         old_base = _normalized_saved_base(previous["upstream_base"], "UPSTREAM_BASE_URL")
         old_target = _normalized_saved_base(previous.get("target_base"), "TARGET_BASE_URL")
@@ -417,55 +485,100 @@ class Service:
                 compare = _normalized_saved_base(value, key.upper()) if key.endswith("_base") else value
                 if compare != actual:
                     raise SyncError("配置已被其他页面修改，请刷新后重试")
-        values = self.merge_config(patch)
+        values = self.merge_config(patch, validate_config=False)
         old_alias = _normalized_saved_base(previous.get("upstream_identity_base", ""), "UPSTREAM_IDENTITY_BASE_URL")
         old_identity = old_alias or old_base
         new_base = values["upstream_base"]
+        old_target_alias = _normalized_saved_base(previous.get("target_identity_base", ""), "TARGET_IDENTITY_BASE_URL")
+        old_target_identity = old_target_alias or old_target
+        new_target = values["target_base"]
         email_changed = previous.get("upstream_email") != values["upstream_email"]
-        target_changed = old_target != values["target_base"]
+        target_base_changed = old_target != new_target
         base_changed = old_base != new_base
-        explicit_target_identity = (_normalized_saved_base(raw_explicit_identity, "UPSTREAM_IDENTITY_BASE_URL")
-                                    if raw_explicit_identity else "")
+
+        # Resolve target identity first so same-site target URL changes (e.g. domain <-> LAN IP)
+        # preserve target_id, state.json, users, quota rules, and upstream Key reuse.
+        explicit_t_identity = (_normalized_saved_base(raw_explicit_target_identity, "TARGET_IDENTITY_BASE_URL")
+                               if raw_explicit_target_identity else "")
+        target_identity_explicitly_changed = explicit_target_identity and (
+            values["target_identity_base"] != old_target_alias
+            or (bool(explicit_t_identity) and explicit_t_identity == new_target and old_target_identity != new_target))
+        if target_site_mode == "new_site":
+            if target_identity_explicitly_changed and values["target_identity_base"]:
+                raise SyncError("切换到全新本地站点时不能同时指定原本地站点地址")
+            if old_target_alias and new_target == old_target_identity:
+                raise SyncError("切换到全新本地站点时，新地址不能与当前沿用的原本地站点身份相同")
+            values["target_identity_base"] = ""
+        elif target_site_mode == "same_site":
+            if explicit_target_identity and raw_explicit_target_identity == "" and old_target_alias:
+                raise SyncError("同时清空了原本地站点地址，如要切换到全新本地站点请选择「切换到全新的本地 Sub2API」")
+            if target_identity_explicitly_changed and explicit_t_identity not in {"", old_target_identity}:
+                raise SyncError("同时修改了原本地站点地址，请清空原本地站点地址或取消自动沿用后再保存")
+            values["target_identity_base"] = "" if old_target_identity == new_target else old_target_identity
+        elif not target_identity_explicitly_changed and target_base_changed:
+            values["target_identity_base"] = (
+                old_target_identity
+                if old_target_identity != new_target and self._has_target_history(previous) else "")
+        new_target_identity = values["target_identity_base"] or new_target
+        target_identity_changed = old_target_identity != new_target_identity
+
+        explicit_u_identity = (_normalized_saved_base(raw_explicit_identity, "UPSTREAM_IDENTITY_BASE_URL")
+                               if raw_explicit_identity else "")
         identity_explicitly_changed = explicit_identity and (
             values["upstream_identity_base"] != old_alias
-            or (bool(explicit_target_identity) and explicit_target_identity == new_base and old_identity != new_base))
+            or (bool(explicit_u_identity) and explicit_u_identity == new_base and old_identity != new_base))
         if site_mode == "new_site":
             if identity_explicitly_changed and values["upstream_identity_base"]:
                 raise SyncError("切换到全新上游站点时不能同时指定原站点地址")
             values["upstream_identity_base"] = ""
         elif site_mode == "same_site":
-            if email_changed or target_changed:
+            if email_changed or target_identity_changed or target_site_mode == "new_site":
                 raise SyncError("更改上游邮箱或本地站点时无法沿用原上游站点身份")
-            if identity_explicitly_changed and explicit_target_identity not in {"", old_identity}:
+            if identity_explicitly_changed and explicit_u_identity not in {"", old_identity}:
                 raise SyncError("同时修改了原站点地址，请清空原站点地址或取消自动沿用后再保存")
             values["upstream_identity_base"] = "" if old_identity == new_base else old_identity
         elif not identity_explicitly_changed:
-            if email_changed or target_changed:
+            if email_changed or target_identity_changed or target_site_mode == "new_site":
                 values["upstream_identity_base"] = ""
             elif base_changed:
                 values["upstream_identity_base"] = (
                     old_identity if old_identity != new_base and self._has_upstream_history(previous) else "")
         config = self.config(values)
         values["upstream_identity_base"] = config.upstream_identity_base
+        values["target_identity_base"] = config.target_identity_base
 
-        old_effective = (old_identity, previous.get("upstream_email"), old_target)
-        new_effective = (values["upstream_identity_base"] or new_base, values["upstream_email"], values["target_base"])
+        old_effective = (old_identity, previous.get("upstream_email"), old_target_identity)
+        new_effective = (values["upstream_identity_base"] or new_base, values["upstream_email"],
+                         values["target_identity_base"] or new_target)
         identity_changed = old_effective != new_effective
         same_site_domain_changed = base_changed and not identity_changed
-        recovered_identity = (identity_changed and not target_changed and not email_changed
+        same_site_target_changed = target_base_changed and not target_identity_changed and target_site_mode != "new_site"
+        recovered_identity = (identity_changed and not target_identity_changed and not email_changed
                               and bool(values["upstream_identity_base"]))
+        recovered_target_identity = (target_identity_changed and not target_base_changed and not email_changed
+                                     and bool(values["target_identity_base"]) and target_site_mode != "new_site")
+        target_site_switched = (target_identity_changed and not recovered_target_identity) or target_site_mode == "new_site"
         old_rules, new_rules = self._rules(previous), self._rules(values)
         session_sides = [side for side in ("upstream", "target") if any(
             previous.get(f"{side}_{token}") != values[f"{side}_{token}"]
             for token in ("access_token", "refresh_token"))]
-        requires_idle = any(self._busy_view(values, key) != self._busy_view(previous, key)
-                            for key in values if key not in LIVE_SETTINGS)
+        if target_site_mode == "new_site" and "target" not in session_sides:
+            session_sides.append("target")
+        if site_mode == "new_site" and "upstream" not in session_sides:
+            session_sides.append("upstream")
+        requires_idle = (
+            target_site_switched or identity_changed
+            or any(self._busy_view(values, key) != self._busy_view(previous, key)
+                   for key in values if key not in LIVE_SETTINGS))
         return {
             "previous": previous, "values": values, "config": config,
             "old_base": old_base, "old_identity": old_identity, "new_base": new_base,
-            "target_changed": target_changed, "identity_changed": identity_changed,
+            "old_target": old_target, "old_target_identity": old_target_identity, "new_target": new_target,
+            "target_changed": target_site_switched, "identity_changed": identity_changed,
             "same_site_domain_changed": same_site_domain_changed,
+            "same_site_target_changed": same_site_target_changed,
             "recovered_identity": recovered_identity,
+            "recovered_target_identity": recovered_target_identity,
             "old_rules": old_rules, "new_rules": new_rules,
             "session_sides": session_sides, "requires_idle": requires_idle,
         }
@@ -477,10 +590,15 @@ class Service:
         old_base = prepared["old_base"]
         old_identity = prepared["old_identity"]
         new_base = prepared["new_base"]
+        old_target = prepared["old_target"]
+        old_target_identity = prepared["old_target_identity"]
+        new_target = prepared["new_target"]
         target_changed = prepared["target_changed"]
         identity_changed = prepared["identity_changed"]
         same_site_domain_changed = prepared["same_site_domain_changed"]
+        same_site_target_changed = prepared["same_site_target_changed"]
         recovered_identity = prepared["recovered_identity"]
+        recovered_target_identity = prepared["recovered_target_identity"]
         old_rules = prepared["old_rules"]
         new_rules = prepared["new_rules"]
         session_sides = prepared["session_sides"]
@@ -513,12 +631,13 @@ class Service:
             rule.update(enabled=False, user_ids=[], next_run_at=None)
             self.store.put("quota_rule", rule)
             self.store.put("quota_rule_version", secrets.token_hex(8))
+            self.store.put("target_epoch", secrets.token_hex(8))
             self.store.put("quota_retry", None)
         for side in ("upstream", "target"):
             if any(previous.get(key) != values[key] for key in values
-                   if key.startswith(side + "_") and key != "upstream_identity_base"):
+                   if key.startswith(side + "_") and key != f"{side}_identity_base"):
                 self.store.put("connection_" + side, None)
-        if values["sync_enabled"] and (same_site_domain_changed or recovered_identity):
+        if values["sync_enabled"] and (same_site_domain_changed or recovered_identity or recovered_target_identity):
             self.store.put("sync_schedule", {"next_run": time.time()})
         elif previous["interval_minutes"] != values["interval_minutes"] or (
                 not previous["sync_enabled"] and values["sync_enabled"]):
@@ -526,13 +645,20 @@ class Service:
         # Re-check immediately when a configured rule or its prerequisites change.
         prerequisites = previous.get("sync_accounts") != values["sync_accounts"]
         for key, rule in new_rules.items():
-            if same_site_domain_changed or prerequisites or old_rules.get(key) != rule:
+            if (same_site_domain_changed or recovered_target_identity
+                    or prerequisites or old_rules.get(key) != rule):
                 self._schedule_stable_now(key, rule, time.time())
         self.store.put("config_revision", secrets.token_hex(8))
-        if same_site_domain_changed:
+        if same_site_domain_changed and same_site_target_changed:
+            self.log("INFO", f"已更换上游地址（{old_base} → {new_base}）与本地地址（{old_target} → {new_target}），原站点身份与历史 Key 已保持")
+        elif same_site_domain_changed:
             self.log("INFO", f"已更换同一上游站点的地址：{old_base} → {new_base}，沿用站点身份 {old_identity}")
+        elif same_site_target_changed:
+            self.log("INFO", f"已更换同一本地站点的访问地址：{old_target} → {new_target}，沿用本地站点身份 {old_target_identity}")
         elif recovered_identity:
             self.log("INFO", f"已恢复原上游站点身份：{values['upstream_identity_base']}")
+        elif recovered_target_identity:
+            self.log("INFO", f"已恢复原本地站点身份：{values['target_identity_base']}")
         else:
             self.log("INFO", "连接与同步设置已保存")
 
@@ -544,6 +670,9 @@ class Service:
         site_mode = patch.pop("upstream_site_mode", None)
         if site_mode not in (None, "same_site", "new_site"):
             raise SyncError("上游站点切换方式无效")
+        target_site_mode = patch.pop("target_site_mode", None)
+        if target_site_mode not in (None, "same_site", "new_site"):
+            raise SyncError("本地站点切换方式无效")
         expected = patch.pop("expected_config", None)
         if expected is not None:
             if (not isinstance(expected, dict) or not expected
@@ -553,10 +682,16 @@ class Service:
         explicit_identity = "upstream_identity_base" in patch
         raw_explicit_identity = (patch["upstream_identity_base"].strip()
                                  if explicit_identity and isinstance(patch.get("upstream_identity_base"), str) else "")
+        explicit_target_identity = "target_identity_base" in patch
+        raw_explicit_target_identity = (
+            patch["target_identity_base"].strip()
+            if explicit_target_identity and isinstance(patch.get("target_identity_base"), str) else "")
         need_drain = False
         with self.settings_lock:
             prepared = self._prepare_config_save(
-                patch, site_mode, expected, explicit_identity, raw_explicit_identity)
+                patch, site_mode, target_site_mode, expected,
+                explicit_identity, raw_explicit_identity,
+                explicit_target_identity, raw_explicit_target_identity)
             with self.pending_lock:
                 if self.closing:
                     raise SyncError("工作台服务正在关闭")
@@ -580,7 +715,9 @@ class Service:
             tokens = []
             with self.settings_lock:
                 prepared = self._prepare_config_save(
-                    patch, site_mode, expected, explicit_identity, raw_explicit_identity)
+                    patch, site_mode, target_site_mode, expected,
+                    explicit_identity, raw_explicit_identity,
+                    explicit_target_identity, raw_explicit_target_identity)
                 raw_timeout = prepared["previous"].get("timeout", 30)
                 if type(raw_timeout) is int and 1 <= raw_timeout <= 120:
                     drain_timeout = max(35, raw_timeout + 10)
@@ -607,7 +744,9 @@ class Service:
                         raise SyncError("仍有任务正在收尾，暂未能停止；请稍后重试")
                 with self.settings_lock:
                     prepared = self._prepare_config_save(
-                        patch, site_mode, expected, explicit_identity, raw_explicit_identity)
+                        patch, site_mode, target_site_mode, expected,
+                        explicit_identity, raw_explicit_identity,
+                        explicit_target_identity, raw_explicit_target_identity)
                     self._commit_config_save(prepared)
                     return self.public_config()
             finally:
@@ -686,6 +825,49 @@ class Service:
                 return True
         return False
 
+    @staticmethod
+    def _profile_key_count(state: dict) -> int:
+        ordinary, stable = Service._state_route_mappings(state)
+        keys = {entry["upstream_key_id"] for entry in ordinary if type(entry.get("upstream_key_id")) is int}
+        for entry in stable:
+            keys.update(key_id for key_id in (entry.get("keys") or {}).values() if type(key_id) is int)
+        return len(keys)
+
+    @staticmethod
+    def _profile_target_overlap(current_state: dict, candidate_state: dict) -> tuple[int, bool]:
+        """Count matching local route IDs and reject candidates with conflicting group or account IDs."""
+        matched = 0
+        cur_groups = current_state.get("groups")
+        cand_groups = candidate_state.get("groups")
+        if isinstance(cur_groups, dict) and isinstance(cand_groups, dict):
+            for gid in set(cur_groups) & set(cand_groups):
+                cur, cand = cur_groups.get(gid), cand_groups.get(gid)
+                if not isinstance(cur, dict) or not isinstance(cand, dict):
+                    continue
+                cur_lgid, cand_lgid = cur.get("local_group_id"), cand.get("local_group_id")
+                cur_laid, cand_laid = cur.get("local_account_id"), cand.get("local_account_id")
+                if type(cur_lgid) is int and type(cand_lgid) is int and cur_lgid != cand_lgid:
+                    return 0, True
+                if type(cur_laid) is int and type(cand_laid) is int and cur_laid != cand_laid:
+                    return 0, True
+                if type(cur_lgid) is int and cur_lgid == cand_lgid:
+                    matched += 1
+        for key in set(current_state) & set(candidate_state):
+            if not key.startswith(("low_cost", "best_source")):
+                continue
+            cur, cand = current_state.get(key), candidate_state.get(key)
+            if not isinstance(cur, dict) or not isinstance(cand, dict):
+                continue
+            cur_lgid, cand_lgid = cur.get("local_group_id"), cand.get("local_group_id")
+            cur_laid, cand_laid = cur.get("local_account_id"), cand.get("local_account_id")
+            if type(cur_lgid) is int and type(cand_lgid) is int and cur_lgid != cand_lgid:
+                return 0, True
+            if type(cur_laid) is int and type(cand_laid) is int and cur_laid != cand_laid:
+                return 0, True
+            if type(cur_lgid) is int and cur_lgid == cand_lgid:
+                matched += 1
+        return matched, False
+
     def _has_upstream_history(self, values: dict) -> bool:
         try:
             config = self.config(values)
@@ -695,12 +877,25 @@ class Service:
                 or bool(self.store.get("groups"))
                 or any((self.store.get(key) or {}).get("local_group_id") for key in self._rules(values)))
 
+    def _has_target_history(self, values: dict) -> bool:
+        try:
+            config = self.config(values)
+        except SyncError:
+            return False
+        quota = self.store.get("quota_rule") or {}
+        return (bool(config.target_identity_base) or self._state_has_routes(config.state_file)
+                or bool(self.store.get("groups")) or bool(self.store.get("users"))
+                or bool(quota.get("enabled"))
+                or any((self.store.get(key) or {}).get("local_group_id") for key in self._rules(values)))
+
     def upstream_identity_info(self, values=None) -> dict:
         try:
             config = self.config(values)
         except SyncError:
             return {"current": "", "migrated": False, "source_id": "", "has_routes": False, "candidates": []}
-        occupied_endpoints = {canonical_endpoint(config.upstream_identity_api), canonical_endpoint(config.target_api)}
+        occupied_endpoints = {canonical_endpoint(config.upstream_identity_api),
+                              canonical_endpoint(config.target_api),
+                              canonical_endpoint(config.target_identity_api)}
         try:
             current_path = config.state_file.resolve()
             paths = list((self.directory / "profiles").glob("*/state.json"))
@@ -715,7 +910,7 @@ class Service:
                 identity = state.get("identity")
                 if (type(state.get("version")) is not int or state["version"] != 1 or not isinstance(identity, dict)
                         or identity.get("upstream_email") != config.upstream_email
-                        or identity.get("target_api") != config.target_api):
+                        or identity.get("target_api") != config.target_identity_api):
                     continue
                 upstream_api = identity.get("upstream_api")
                 if not isinstance(upstream_api, str):
@@ -736,6 +931,76 @@ class Service:
                 "source_id": hashlib.sha256((config.upstream_identity_api + "|" + config.upstream_email).encode()).hexdigest()[:12],
                 "has_routes": self._state_has_routes(config.state_file),
                 "candidates": sorted(candidates, key=lambda row: row["updated_at"], reverse=True)}
+
+    def target_identity_info(self, values=None) -> dict:
+        try:
+            config = self.config(values)
+        except SyncError:
+            return {"current": "", "migrated": False, "target_id": "", "has_routes": False,
+                    "has_keys": False, "candidates": []}
+        occupied_endpoints = {canonical_endpoint(config.target_identity_api),
+                              canonical_endpoint(config.upstream_api),
+                              canonical_endpoint(config.upstream_identity_api)}
+        current_state = self._read_profile_state(config.state_file)
+        try:
+            current_path = config.state_file.resolve()
+            paths = list((self.directory / "profiles").glob("*/state.json"))
+        except (OSError, RuntimeError):
+            paths = ()
+        candidates = []
+        for path in paths:
+            try:
+                if path.resolve() == current_path:
+                    continue
+                state = self._read_profile_state(path)
+                identity = state.get("identity")
+                if (type(state.get("version")) is not int or state["version"] != 1 or not isinstance(identity, dict)
+                        or identity.get("upstream_email") != config.upstream_email):
+                    continue
+                cand_upstream_api = identity.get("upstream_api")
+                target_api = identity.get("target_api")
+                if not isinstance(cand_upstream_api, str) or not isinstance(target_api, str):
+                    continue
+                same_upstream = cand_upstream_api == config.upstream_identity_api
+                if not same_upstream and config.upstream_identity_base:
+                    continue
+                cand_upstream_base, cand_upstream_norm_api = normalize_base(cand_upstream_api, "UPSTREAM_IDENTITY_BASE_URL")
+                identity_base, identity_api = normalize_base(target_api, "TARGET_IDENTITY_BASE_URL")
+                if canonical_endpoint(identity_api) in occupied_endpoints:
+                    continue
+                if not same_upstream and canonical_endpoint(cand_upstream_norm_api) in {
+                        canonical_endpoint(config.target_api), canonical_endpoint(identity_api)}:
+                    continue
+                groups, stable_groups = self._profile_route_counts(state)
+                keys = self._profile_key_count(state)
+                if not groups and not stable_groups and not keys:
+                    continue
+                matched_groups, _ = self._profile_target_overlap(current_state, state) if same_upstream else (0, False)
+                updated_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+            except (OSError, ValueError, OverflowError, RuntimeError, SyncError):
+                continue
+            entry = {
+                "identity_base": identity_base,
+                "target_id": hashlib.sha256(identity_api.encode()).hexdigest()[:12],
+                "groups": groups, "stable_groups": stable_groups, "keys": keys,
+                "matched_groups": matched_groups, "updated_at": updated_at,
+            }
+            if not same_upstream:
+                entry["upstream_identity_base"] = cand_upstream_base
+            candidates.append(entry)
+        candidates.sort(
+            key=lambda row: (not row.get("upstream_identity_base"), row["matched_groups"] > 0,
+                             row["matched_groups"], row["keys"], row["updated_at"]),
+            reverse=True,
+        )
+        return {
+            "current": config.effective_target_identity_base,
+            "migrated": bool(config.target_identity_base),
+            "target_id": hashlib.sha256(config.target_identity_api.encode()).hexdigest()[:12],
+            "has_routes": self._state_has_routes(config.state_file),
+            "has_keys": self._profile_key_count(current_state) > 0,
+            "candidates": candidates,
+        }
 
     def redact(self, message):
         values = self.store.get("config", {})
@@ -775,6 +1040,11 @@ class Service:
                                "request_seconds": int(time.time() - live["request_at"]) if request else None}
         return job
 
+    @staticmethod
+    def _effective_target_identity(values: dict) -> str:
+        alias = _normalized_saved_base(values.get("target_identity_base", ""), "TARGET_IDENTITY_BASE_URL")
+        return alias or _normalized_saved_base(values.get("target_base", ""), "TARGET_BASE_URL")
+
     def submit(self, kind, payload=None, request_key=None):
         if kind not in {"sync", "preview", "connect", "refresh_users", "batch_users", "quota_reset", *SELECTORS}:
             raise SyncError("未知任务类型")
@@ -787,7 +1057,7 @@ class Service:
             payload["_settings"] = self.store.get("config")
             if kind == "quota_reset" and payload.get("period"):
                 payload.setdefault("rule_version", self._quota_rule_version())
-                payload.setdefault("target_base", _normalized_saved_base(payload["_settings"].get("target_base"), "TARGET_BASE_URL"))
+                payload.setdefault("target_base", self._effective_target_identity(payload["_settings"]))
             singleton = kind in {"sync", "preview", "refresh_users", "quota_reset", *SELECTORS}
             slot = self._slot(kind, payload)
             if singleton and slot in self.pending_kinds:
@@ -807,14 +1077,18 @@ class Service:
             self.pool.submit(self._run_job, job_id, kind, payload)
         return job_id
 
-    def submit_quota_reset(self, rule_patch, request_key=None, expected_target_base=None):
+    def submit_quota_reset(self, rule_patch, request_key=None, expected_target_base=None, expected_target_epoch=None):
         if expected_target_base is not None and not isinstance(expected_target_base, str):
+            raise SyncError("目标站点校验参数无效")
+        if expected_target_epoch is not None and not isinstance(expected_target_epoch, str):
             raise SyncError("目标站点校验参数无效")
         with self.settings_lock:
             if expected_target_base is not None:
                 current_target = _normalized_saved_base(self.store.get("config").get("target_base"), "TARGET_BASE_URL")
                 if _normalized_saved_base(expected_target_base, "TARGET_BASE_URL") != current_target:
                     raise SyncError("本地站点已变更，请刷新成员列表后重新确认重置")
+            if expected_target_epoch is not None and expected_target_epoch != self._target_epoch():
+                raise SyncError("本地站点已变更，请刷新成员列表后重新确认重置")
             rule = self._quota_rule(rule_patch, persist=False)
             if rule["scope"] == "selected" and not rule["user_ids"]:
                 raise SyncError("请至少选择一位成员")
@@ -1188,8 +1462,12 @@ class Service:
         return {"created": created, "skipped": skipped, "failures": failed, "failed": len(failed),
                 "total": len(payload["users"]), "export_available": bool(credentials)}
 
-    def save_quota_rule(self, patch, persist=True):
+    def save_quota_rule(self, patch, persist=True, expected_target_epoch=None):
+        if expected_target_epoch is not None and not isinstance(expected_target_epoch, str):
+            raise SyncError("目标站点校验参数无效")
         with self.settings_lock:
+            if expected_target_epoch is not None and expected_target_epoch != self._target_epoch():
+                raise SyncError("本地站点已变更，请刷新成员列表后重新配置重置规则")
             return self._quota_rule(patch, persist)
 
     def _quota_rule(self, patch, persist):
@@ -1328,10 +1606,12 @@ class Service:
                 self.store.put("quota_retry", None)
                 return
             current_rule = quota_rule_normalized(self.store.get("quota_rule"))
-            current_target = _normalized_saved_base(self.store.get("config").get("target_base"), "TARGET_BASE_URL")
-            payload_target = _normalized_saved_base(
-                payload.get("target_base") or (payload.get("_settings") or {}).get("target_base") or current_target,
-                "TARGET_BASE_URL")
+            current_target = self._effective_target_identity(self.store.get("config"))
+            payload_settings = payload.get("_settings") or {}
+            payload_target = (
+                _normalized_saved_base(payload["target_base"], "TARGET_BASE_URL")
+                if payload.get("target_base") else
+                (self._effective_target_identity(payload_settings) if payload_settings else current_target))
             current_version = self._quota_rule_version()
             if (not current_rule.get("enabled")
                     or current_target != payload_target
@@ -1367,7 +1647,7 @@ class Service:
             self.store.put("quota_retry", None)
             current_version = self._quota_rule_version()
             if (rule["enabled"] and period == retry["period"]
-                    and self.config().target_base == retry["target_base"]
+                    and self.config().effective_target_identity_base == retry["target_base"]
                     and _quota_rule_signature(rule) == _quota_rule_signature(retry["rule"])
                     and (retry.get("rule_version") is None or retry.get("rule_version") == current_version)):
                 try:
@@ -1417,8 +1697,11 @@ class Service:
         with self.settings_lock:
             config = self.public_config()
             config_revision = self._config_revision()
+            quota_rule_version = self._quota_rule_version()
+            target_epoch = self._target_epoch()
             rules = self._rules(self.store.get("config"))
             identity = self.upstream_identity_info()
+            target_identity = self.target_identity_info()
         report = self.store.get("report", {})
         groups = self.store.get("groups", [])
         states = {status: sum(group["status"] == status for group in groups) for status in ("active", "inactive", "pending")}
@@ -1430,7 +1713,9 @@ class Service:
                 states[status["status"]] += 1
             key_ids.update(status.get("retained_key_ids", []))
             stable_models += len(status.get("models", [])) if status.get("status") == "active" else 0
-        return {"config": config, "config_revision": config_revision, "upstream_identity": identity,
+        return {"config": config, "config_revision": config_revision, "quota_rule_version": quota_rule_version,
+                "target_epoch": target_epoch,
+                "upstream_identity": identity, "target_identity": target_identity,
                 "stats": {**states, "visible": report.get("visible_groups", 0),
                                              "models": sum(len(group.get("models", [])) for group in groups if group["status"] == "active") +
                                                        stable_models,

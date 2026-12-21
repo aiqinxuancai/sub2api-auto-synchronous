@@ -292,7 +292,9 @@ def create_app(directory=None, *, service=None, start_scheduler=True):
 
     @app.put("/api/quota")
     async def save_quota(request: Request, manager=Depends(current)):
-        return manager.save_quota_rule(await payload(request))
+        body = await payload(request)
+        expected_epoch = body.pop("expected_target_epoch", None)
+        return manager.save_quota_rule(body, expected_target_epoch=expected_epoch)
 
     @app.post("/api/jobs/reset-balances")
     async def reset_balances(request: Request, manager=Depends(current)):
@@ -302,7 +304,8 @@ def create_app(directory=None, *, service=None, start_scheduler=True):
         key = body.get("request_key")
         if key is not None and (not isinstance(key, str) or not 8 <= len(key) <= 100):
             raise SyncError("重置请求标识无效")
-        return {"job_id": manager.submit_quota_reset(body["rule"], key, body.get("expected_target_base"))}
+        return {"job_id": manager.submit_quota_reset(
+            body["rule"], key, body.get("expected_target_base"), body.get("expected_target_epoch"))}
 
     @app.get("/api/logs")
     def logs(after: int = 0, level: str = "", search: str = "", manager=Depends(current)):

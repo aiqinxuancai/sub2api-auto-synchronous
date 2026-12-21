@@ -160,7 +160,7 @@ class ConfigurationTests(unittest.TestCase):
     def test_new_site_and_connection_identity_changes_isolate_profiles(self):
         for reason, change in (("new_site", {"upstream_base": "https://different.example.org", "upstream_site_mode": "new_site"}),
                                ("email", {"upstream_email": "other@example.org"}),
-                               ("target", {"target_base": "https://UP.example.org:443/api/v1/"})):
+                               ("target", {"target_base": "https://UP.example.org:443/api/v1/", "target_site_mode": "new_site"})):
             with self.subTest(reason=reason):
                 service = Service(self.root / reason, start_scheduler=False)
                 try:
@@ -482,6 +482,177 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(first.get("config"), {"counter": 9})
         self.assertEqual(first.get("quota_rule"), {"counter": 9})
+
+    def test_same_site_target_url_switch_keeps_profile_target_id_users_and_quota_rule(self):
+        service = Service(self.root, start_scheduler=False)
+        self.addCleanup(service.close)
+        service.save_config({
+            "upstream_base": "https://up.example.org", "upstream_email": "up@example.org",
+            "target_base": "https://sa.example.org", "sync_enabled": True,
+            "stable_groups": [new_rule("low_cost", "openai")],
+        })
+        original_path = service.config().state_file
+        original_target_id = service.target_identity_info()["target_id"]
+        state = State(service.config())
+        state.data["groups"]["7"] = {"local_group_id": 11, "upstream_key_id": 42}
+        state.save()
+        service.store.put("groups", [{"upstream_id": 7, "local_group_id": 11, "key_id": 42}])
+        service.store.put("users", [{"id": 2, "email": "alice@example.org"}])
+        service.store.put("connection_target", {"ok": True})
+        service.store.put("quota_retry", {"period": "2026-12", "target_base": "https://sa.example.org", "retry_at": 99})
+        service.save_quota_rule({"enabled": True, "scope": "selected", "user_ids": [2], "amount": 50})
+        service.store.put("quota_retry", {"period": "2026-12", "target_base": "https://sa.example.org", "retry_at": 99})
+
+        # Switching to a LAN IP on the same local Sub2API preserves profile, target_id, users, and quota rule.
+        saved = service.save_config({"target_base": "http://172.16.1.225:8080"})
+        self.assertEqual(saved["target_base"], "http://172.16.1.225:8080")
+        self.assertEqual(saved["target_identity_base"], "https://sa.example.org")
+        self.assertEqual(service.config().state_file, original_path)
+        self.assertEqual(service.target_identity_info()["target_id"], original_target_id)
+        self.assertIsNone(service.store.get("connection_target"))
+        self.assertEqual(service.store.get("users"), [{"id": 2, "email": "alice@example.org"}])
+        self.assertTrue(service.store.get("quota_rule")["enabled"])
+        self.assertEqual(service.store.get("quota_rule")["user_ids"], [2])
+        self.assertEqual(service.store.get("quota_retry")["target_base"], "https://sa.example.org")
+
+        # F1: explicit target_site_mode="new_site" must reject reopening the old target identity A,
+        # and F9: clearing target_identity_base while same_site is selected must be rejected.
+        with self.assertRaisesRegex(SyncError, "不能与当前沿用的原本地站点身份相同"):
+            service.save_config({"target_base": "https://sa.example.org", "target_site_mode": "new_site"})
+        with self.assertRaisesRegex(SyncError, "同时清空了原本地站点地址"):
+            service.save_config({"target_base": "http://172.16.1.226:8080", "target_site_mode": "same_site",
+                                 "target_identity_base": ""})
+        # F8: loopback aliases (127.0.0.1 vs localhost vs [::1]) are rejected as self-sync.
+        with self.assertRaisesRegex(SyncError, "上游与目标站点不能相同"):
+            service.save_config({"upstream_base": "http://127.0.0.1:8080", "target_base": "http://localhost:8080",
+                                 "upstream_site_mode": "new_site", "target_site_mode": "new_site"})
+        # F10: combined save moving upstream_identity_base to old target identity while target switches to new_site succeeds.
+        combined = service.save_config({
+            "upstream_identity_base": "https://sa.example.org",
+            "target_base": "https://fresh-target.example.org",
+            "target_site_mode": "new_site",
+        })
+        self.assertEqual(combined["upstream_identity_base"], "https://sa.example.org")
+        self.assertEqual(combined["target_identity_base"], "")
+        self.assertFalse(service.store.get("quota_rule")["enabled"])
+
+        # Restore back to test reverting target_base to original identity cleanly.
+        service.save_config({
+            "upstream_base": "https://up.example.org", "upstream_site_mode": "new_site",
+            "target_base": "http://172.16.1.225:8080", "target_identity_base": "https://sa.example.org",
+        })
+        # Switching back to the original domain collapses target_identity_base cleanly.
+        reverted = service.save_config({"target_base": "https://sa.example.org"})
+        self.assertEqual(reverted["target_identity_base"], "")
+        self.assertEqual(service.config().state_file, original_path)
+
+        # F1: switching to a target with new_site clears any cached target session on that profile.
+        cached = State(service.config())
+        cached.data["sessions"]["target"] = {"access_token": "stale-jwt"}
+        cached.save()
+        old_epoch = service.overview()["target_epoch"]
+        service.save_config({"target_base": "https://sa.example.org", "target_site_mode": "new_site"})
+        self.assertNotIn("target", State(service.config()).data["sessions"])
+        # F5: replacing the target behind the same URL rotates target_epoch and rejects stale quota actions.
+        self.assertNotEqual(service.overview()["target_epoch"], old_epoch)
+        with self.assertRaisesRegex(SyncError, "本地站点已变更"):
+            service.submit_quota_reset(
+                {"enabled": False, "scope": "selected", "user_ids": [2], "amount": 50},
+                expected_target_base="https://sa.example.org",
+                expected_target_epoch=old_epoch,
+            )
+        with self.assertRaisesRegex(SyncError, "本地站点已变更"):
+            service.save_quota_rule(
+                {"enabled": True, "scope": "selected", "user_ids": [2], "amount": 50},
+                expected_target_epoch=old_epoch,
+            )
+
+    def test_target_identity_startup_auto_adoption_recovers_keys_after_lan_switch(self):
+        service = Service(self.root, start_scheduler=False)
+        service.save_config({
+            "upstream_base": "https://aihub.example.org", "upstream_email": "u@example.org",
+            "target_base": "https://sa.example.org", "sync_enabled": True,
+        })
+        old_profile = service.config().state_file
+        old_state = State(service.config())
+        old_state.data["groups"]["7"] = {"local_group_id": 11, "upstream_key_id": 101}
+        old_state.data["groups"]["8"] = {"local_group_id": 12, "upstream_key_id": 102}
+        old_state.save()
+        # Simulate pre-upgrade switch to LAN IP creating a fresh state.json with discovered local_group_id but 0 keys.
+        service.save_config({"target_base": "http://172.16.1.225:8080", "target_site_mode": "new_site"})
+        new_state = State(service.config())
+        new_state.data["groups"]["7"] = {"local_group_id": 11, "last_status": "active"}
+        new_state.data["groups"]["8"] = {"local_group_id": 12, "last_status": "inactive"}
+        new_state.save()
+        rule = service.save_quota_rule({"enabled": True, "scope": "all_employees", "amount": 50})
+        service.store.put("quota_retry", {
+            "period": "2026-12", "rule": rule, "rule_version": service._quota_rule_version(),
+            "target_base": "http://172.16.1.225:8080", "retry_at": 99,
+        })
+        raw = service.store.get("config")
+        raw.pop("target_identity_base", None)
+        service.store.put("config", raw)
+        service.close()
+
+        upgraded = Service(self.root, start_scheduler=False)
+        try:
+            self.assertEqual(upgraded.public_config()["target_identity_base"], "https://sa.example.org")
+            self.assertEqual(upgraded.config().state_file, old_profile)
+            self.assertTrue(upgraded.target_identity_info()["has_keys"])
+            # F7: pending monthly retry saved under pre-adoption LAN URL is migrated to the adopted identity.
+            self.assertEqual(upgraded.store.get("quota_retry")["target_base"], "https://sa.example.org")
+            self.assertTrue(any("已自动沿用原本地站点身份" in row["message"] for row in upgraded.store.logs()))
+        finally:
+            upgraded.close()
+
+        # F2: an empty unrelated target B with 0 matched groups must NOT auto-adopt target A on startup.
+        unrelated = self.root / "unrelated"
+        svc2 = Service(unrelated, start_scheduler=False)
+        svc2.save_config({
+            "upstream_base": "https://aihub.example.org", "upstream_email": "u@example.org",
+            "target_base": "https://target-a.example.org",
+        })
+        s_a = State(svc2.config())
+        s_a.data["groups"]["7"] = {"local_group_id": 11, "upstream_key_id": 101}
+        s_a.save()
+        svc2.save_config({"target_base": "https://target-b.example.org", "target_site_mode": "new_site"})
+        raw2 = svc2.store.get("config")
+        raw2.pop("target_identity_base", None)
+        svc2.store.put("config", raw2)
+        svc2.close()
+        restarted2 = Service(unrelated, start_scheduler=False)
+        try:
+            self.assertEqual(restarted2.public_config()["target_identity_base"], "")
+            self.assertEqual(len(restarted2.target_identity_info()["candidates"]), 1)
+        finally:
+            restarted2.close()
+
+        # F2 (account ID conflict): independent target B sharing numeric local_group_id=11 with target A
+        # but having a different local_account_id must NOT auto-adopt target A on startup.
+        conflicting = self.root / "conflicting"
+        svc3 = Service(conflicting, start_scheduler=False)
+        svc3.save_config({
+            "upstream_base": "https://aihub.example.org", "upstream_email": "u@example.org",
+            "target_base": "https://target-a.example.org",
+        })
+        s3_a = State(svc3.config())
+        s3_a.data["groups"]["7"] = {"local_group_id": 11, "local_account_id": 21, "upstream_key_id": 101}
+        s3_a.save()
+        svc3.save_config({"target_base": "https://target-b.example.org", "target_site_mode": "new_site"})
+        s3_b = State(svc3.config())
+        s3_b.data["groups"]["7"] = {"local_group_id": 11, "local_account_id": 99, "last_status": "active"}
+        s3_b.save()
+        raw3 = svc3.store.get("config")
+        raw3.pop("target_identity_base", None)
+        svc3.store.put("config", raw3)
+        svc3.close()
+        restarted3 = Service(conflicting, start_scheduler=False)
+        try:
+            self.assertEqual(restarted3.public_config()["target_identity_base"], "")
+            info3 = restarted3.target_identity_info()
+            self.assertEqual(info3["candidates"][0]["matched_groups"], 0)
+        finally:
+            restarted3.close()
 
     def test_cli_reads_web_file_and_does_not_load_dotenv(self):
         result = subprocess.run([sys.executable, "-X", "utf8", str(Path(__file__).resolve().parent.parent / "sync_sub2api.py"),

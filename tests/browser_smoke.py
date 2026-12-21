@@ -553,6 +553,55 @@ def main():
                 page.set_viewport_size({"width": 1512, "height": 1000})
                 page.emulate_media(color_scheme="light")
 
+                # Switching local Sub2API address (e.g. domain -> LAN URL) keeps target identity & keys by default,
+                # and splitting under new_site surfaces the one-click target identity recovery banner.
+                page.click('[data-page="settings"]')
+                target_field = page.locator('[name="target_base"]')
+                original_target_base = target_field.input_value()
+                target_same_site = page.locator('[data-target-site-mode][value="same_site"]')
+                target_new_site = page.locator('[data-target-site-mode][value="new_site"]')
+                target_field.fill(sites.base + "/down-lan")
+                expect(target_same_site).to_be_visible()
+                expect(target_same_site).to_be_checked()
+                with page.expect_response(lambda response: response.url.endswith("/api/config") and response.request.method == "PUT") as target_migrated:
+                    save.click()
+                assert target_migrated.value.ok, target_migrated.value.text()
+                assert target_migrated.value.request.post_data_json["target_site_mode"] == "same_site"
+                expect(page.locator("#settings-dirty")).to_have_text("已保存")
+                assert service.config().state_file == original_profile
+                expect(page.locator("#target-identity-note")).to_contain_text(original_target_base)
+
+                target_field.fill(sites.base + "/down-lan2")
+                target_new_site.check()
+                save.click()
+                expect(page.locator("#settings-dirty")).to_have_text("已保存")
+                assert service.config().state_file != original_profile
+                page.click('[data-page="overview"]')
+                target_notice = page.locator("#target-identity-notice")
+                expect(target_notice).to_be_visible()
+                expect(target_notice).to_contain_text(original_target_base)
+                expect(target_notice).to_contain_text("个上游 Key")
+                page.set_viewport_size({"width": 390, "height": 844})
+                assert_text_contrast(target_notice.locator("p").last, "#target-identity-notice")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Target recovery mobile overflow"
+                page.emulate_media(color_scheme="dark")
+                assert_text_contrast(target_notice.locator("p").last, "#target-identity-notice")
+                page.emulate_media(color_scheme="light")
+                page.set_viewport_size({"width": 1512, "height": 1000})
+                with page.expect_response(lambda response: response.url.endswith("/api/config") and response.request.method == "PUT") as target_recovered:
+                    page.click("#target-identity-adopt")
+                assert target_recovered.value.ok, target_recovered.value.text()
+                expect(target_notice).to_be_hidden()
+                assert service.config().state_file == original_profile
+                # Restore target_base back to /down for downstream smoke assertions.
+                page.click('[data-page="settings"]')
+                target_field.fill(original_target_base)
+                save.click()
+                expect(page.locator("#settings-dirty")).to_have_text("已保存")
+                assert service.config().state_file == original_profile
+                assert service.public_config()["target_identity_base"] == ""
+                page.click('[data-page="overview"]')
+
                 # Saving non-live settings while a job is running opens the stop-all-tasks confirmation modal.
                 original_handle = sites.fake.handle
                 entered_held_get = threading.Event()

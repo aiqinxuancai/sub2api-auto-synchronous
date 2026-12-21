@@ -236,10 +236,13 @@ def normalize_base(value: str, name: str) -> tuple[str, str]:
 def canonical_endpoint(api_url: str) -> tuple[str, str, int, str]:
     parsed = urllib.parse.urlsplit(api_url)
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    if host:
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host == "localhost":
+        host = "127.0.0.1"
+    elif host:
         try:
-            host = ipaddress.ip_address(host).compressed
+            address = ipaddress.ip_address(host)
+            host = "127.0.0.1" if address.is_loopback else address.compressed
         except ValueError:
             pass
     return scheme, host, parsed.port or (443 if scheme == "https" else 80), parsed.path.rstrip("/")
@@ -345,9 +348,11 @@ class Config:
     request_interval: float = 1.1
     rate_limit_retries: int = 2
     upstream_identity_base: str = ""
+    target_identity_base: str = ""
     upstream_api: str = field(init=False)
     target_api: str = field(init=False)
     upstream_identity_api: str = field(init=False)
+    _target_identity_api: str = field(init=False, default="")
 
     @property
     def sync_platforms(self) -> set[str]:
@@ -356,6 +361,14 @@ class Config:
     @property
     def effective_upstream_identity_base(self) -> str:
         return self.upstream_identity_base or self.upstream_base
+
+    @property
+    def effective_target_identity_base(self) -> str:
+        return self.target_identity_base or self.target_base
+
+    @property
+    def target_identity_api(self) -> str:
+        return self._target_identity_api or self.target_api
 
     def __post_init__(self) -> None:
         self.upstream_base, self.upstream_api = normalize_base(
@@ -370,8 +383,19 @@ class Config:
                 self.upstream_identity_base, "UPSTREAM_IDENTITY_BASE_URL")
             if self.upstream_identity_base == self.upstream_base:
                 self.upstream_identity_base = ""
-        target_endpoint = canonical_endpoint(self.target_api)
-        if target_endpoint in {canonical_endpoint(self.upstream_api), canonical_endpoint(self.upstream_identity_api)}:
+        if not isinstance(self.target_identity_base, str):
+            raise SyncError("TARGET_IDENTITY_BASE_URL 必须为文本")
+        self.target_identity_base = self.target_identity_base.strip()
+        self._target_identity_api = ""
+        if self.target_identity_base:
+            self.target_identity_base, self._target_identity_api = normalize_base(
+                self.target_identity_base, "TARGET_IDENTITY_BASE_URL")
+            if self.target_identity_base == self.target_base:
+                self.target_identity_base = ""
+                self._target_identity_api = ""
+        upstream_endpoints = {canonical_endpoint(self.upstream_api), canonical_endpoint(self.upstream_identity_api)}
+        target_endpoints = {canonical_endpoint(self.target_api), canonical_endpoint(self.target_identity_api)}
+        if upstream_endpoints & target_endpoints:
             raise SyncError("上游与目标站点不能相同")
         if len(self.prefix) > 50:
             raise SyncError("GROUP_NAME_PREFIX 不能超过 50 个字符")
@@ -398,23 +422,31 @@ class Config:
         identity_base, identity_api = (normalize_base(raw_identity, "UPSTREAM_IDENTITY_BASE_URL")
                                        if raw_identity else (upstream_base, upstream_api))
         target_base, target_api = normalize_base(values["target_base"], "TARGET_BASE_URL")
+        raw_target_identity = values.get("target_identity_base", "")
+        if not isinstance(raw_target_identity, str):
+            raise SyncError("TARGET_IDENTITY_BASE_URL 必须为文本")
+        raw_target_identity = raw_target_identity.strip()
+        target_identity_base, target_identity_api = (
+            normalize_base(raw_target_identity, "TARGET_IDENTITY_BASE_URL")
+            if raw_target_identity else (target_base, target_api))
         email = values.get("upstream_email", "")
         if not isinstance(email, str):
             raise SyncError("UPSTREAM_EMAIL 必须为文本")
-        profile = _profile_id(identity_base, email, target_base)
+        profile = _profile_id(identity_base, email, target_identity_base)
         profiles = directory / "profiles"
         canonical_path = profiles / profile / "state.json"
-        identity = {"upstream_api": identity_api, "upstream_email": email, "target_api": target_api}
+        identity = {"upstream_api": identity_api, "upstream_email": email, "target_api": target_identity_api}
         canonical_data = _read_matching_profile(canonical_path, identity) if canonical_path.exists() else None
         if not canonical_path.exists() or (canonical_data is not None and not _profile_has_routes(canonical_data)):
             # An older Web/CLI could hash either configured URL with its /api/v1 suffix.
             # Keep finding that profile after a normalized save or same-site domain move.
             legacy_ids = []
-            if not raw_identity:
+            if not raw_identity and not raw_target_identity:
                 legacy_ids.append(_profile_id(values["upstream_base"].rstrip("/"), email,
                                               values["target_base"].rstrip("/")))
             legacy_ids.extend(_profile_id(base, email, target) for base, target in (
-                (identity_api, target_base), (identity_base, target_api), (identity_api, target_api)))
+                (identity_api, target_identity_base), (identity_base, target_identity_api),
+                (identity_api, target_identity_api)))
             for legacy in dict.fromkeys(legacy_ids):
                 if legacy == profile:
                     continue
@@ -442,7 +474,7 @@ class Config:
             providers_path=values["providers_path"], max_new_keys=values["max_new_keys"],
             providers_min_groups=values.get("providers_min_groups", DEFAULT_PROVIDERS_MIN_GROUPS),
             disable_unavailable=values["disable_unavailable"], request_interval=values["request_interval"],
-            upstream_identity_base=raw_identity,
+            upstream_identity_base=raw_identity, target_identity_base=raw_target_identity,
         )
 
     def has_target_auth(self) -> bool:
@@ -478,7 +510,7 @@ class State:
     def __init__(self, config: Config):
         self.path = config.state_file
         identity = {"upstream_api": config.upstream_identity_api,
-                    "upstream_email": config.upstream_email, "target_api": config.target_api}
+                    "upstream_email": config.upstream_email, "target_api": config.target_identity_api}
         self.data: dict[str, Any] = {
             "version": 1, "identity": identity, "sessions": {}, "groups": {}}
         if self.path.exists():
@@ -859,7 +891,8 @@ class Client:
             matching_api = (stored_api in {self.api, config.upstream_identity_api}
                             or stored.get("identity_api") == config.upstream_identity_api)
         else:
-            matching_api = stored_api == self.api
+            matching_api = (stored_api in {self.api, config.target_identity_api}
+                            or stored.get("identity_api") == config.target_identity_api)
         if not matching_api or stored.get("email") != self.email:
             stored = {}
         if (self._configured_token_digest and "config_token_digest" in stored
@@ -963,6 +996,8 @@ class Client:
         }
         if self.role == "upstream":
             session["identity_api"] = self.config.upstream_identity_api
+        else:
+            session["identity_api"] = self.config.target_identity_api
         self.state.data["sessions"][self.role] = session
         self.state.save()
 
@@ -1085,9 +1120,11 @@ class KeyReuseContext:
     """Safe bounds for reassigning tool-owned upstream keys during a sync or selector run."""
     reserved_group_ids: set[int] = field(default_factory=set)
     reserved_key_ids: set[int] = field(default_factory=set)
+    reserved_key_digests: set[str] = field(default_factory=set)
     reclaimable_surplus: dict[int, tuple[dict[str, Any] | None, dict[str, Any] | None, str]] = field(default_factory=dict)
     report: dict[str, Any] | None = None
     allow_surplus_deactivation: bool = False
+    local_groups: list[dict[str, Any]] = field(default_factory=list)
 
 
 # Upstream group fields copied to the local group: capabilities, then billing.
@@ -1463,7 +1500,7 @@ class Synchronizer:
         self._ordinary_marker = re.compile(r"\[sub2api-sync:" + re.escape(self.source_id) + r":(\d+)\]")
         self._preferred_marker = re.compile(
             r"\[sub2api-(lowcost|bestsource):" + re.escape(self.source_id) + r":([a-z0-9_-]+)\]")
-        self.target_id = hashlib.sha256(config.target_api.encode()).hexdigest()[:12]
+        self.target_id = hashlib.sha256(config.target_identity_api.encode()).hexdigest()[:12]
         self.new_keys = 0
         self.reused_keys = 0
         self.surplus_deactivated = 0
@@ -1772,6 +1809,14 @@ class Synchronizer:
             raise SyncError(f"上游分组 {group_id}: 复用 Key 后无法取得完整 API Key")
         return target_key
 
+    @staticmethod
+    def _account_serves_other_active_group(account: dict[str, Any] | None, group: dict[str, Any] | None,
+                                           active_local_group_ids: set[int]) -> bool:
+        if account is None:
+            return False
+        own_ids = {group["id"]} if group is not None and "id" in group else set()
+        return bool((set(bound_group_ids(account)) - own_ids) & active_local_group_ids)
+
     def build_key_reuse_context(self, local_groups: list[dict[str, Any]], local_accounts: list[dict[str, Any]],
                                 *, selected_ids: set[int] = frozenset(),
                                 managed_groups: dict[int, dict[str, Any]] | None = None,
@@ -1823,7 +1868,11 @@ class Synchronizer:
                 if type(key_id) is int:
                     reserved_key_ids.add(key_id)
         # Classify ordinary managed routes: active non-surplus routes are reserved; active surplus routes
-        # can only be reclaimed after deactivating their local group and account first.
+        # (and inactive managed groups whose active forwarding account is bound exclusively to that inactive group)
+        # can only be reclaimed after deactivating their local group/account first. Accounts still bound to any
+        # other active local group are always preserved and never reclaimed.
+        active_local_group_ids = {row["id"] for row in local_groups
+                                  if row.get("status") == "active" and "id" in row}
         reclaimable_surplus: dict[int, tuple[dict[str, Any] | None, dict[str, Any] | None, str]] = {}
         for group_id in set(managed_groups) | set(managed_accounts):
             if group_id in reserved_group_ids:
@@ -1832,24 +1881,45 @@ class Synchronizer:
             account = managed_accounts.get(group_id)
             if not self._route_is_active(group, account):
                 continue
+            if self._account_serves_other_active_group(account, group, active_local_group_ids):
+                reserved_group_ids.add(group_id)
+                continue
             platform = (group or account or {}).get("platform")
+            inactive_group_orphaned_account = (
+                group is not None and group.get("status") != "active"
+                and account_is_active(account)
+                and set(bound_group_ids(account)) == {group["id"]}
+            )
             if platform in surplus_platforms:
                 reclaimable_surplus[group_id] = (
                     group, account, (excluded or {}).get(group_id, "no_longer_accessible"))
+            elif inactive_group_orphaned_account:
+                reclaimable_surplus[group_id] = (
+                    group, account, (excluded or {}).get(group_id, "inactive_group"))
             else:
                 reserved_group_ids.add(group_id)
+        reserved_key_digests: set[str] = set()
         for group_id in reserved_group_ids:
-            key_id = self.state.data.get("groups", {}).get(str(group_id), {}).get("upstream_key_id")
+            group_mapping = self.state.data.get("groups", {}).get(str(group_id), {})
+            key_id = group_mapping.get("upstream_key_id")
             if type(key_id) is int:
                 reserved_key_ids.add(key_id)
+            digest = group_mapping.get("key_digest")
+            if isinstance(digest, str) and digest:
+                reserved_key_digests.add(digest)
             for state_key, mapping in self.state.data.items():
                 if state_key.split(":", 1)[0] in {"low_cost", "best_source"} and isinstance(mapping, dict):
                     pref_key_id = (mapping.get("keys") or {}).get(str(group_id))
                     if type(pref_key_id) is int:
                         reserved_key_ids.add(pref_key_id)
+                    pref_digest = mapping.get("key_digest")
+                    if mapping.get("upstream_id") == group_id and isinstance(pref_digest, str) and pref_digest:
+                        reserved_key_digests.add(pref_digest)
         return KeyReuseContext(reserved_group_ids=reserved_group_ids, reserved_key_ids=reserved_key_ids,
+                               reserved_key_digests=reserved_key_digests,
                                reclaimable_surplus=reclaimable_surplus, report=report,
-                               allow_surplus_deactivation=allow_surplus_deactivation)
+                               allow_surplus_deactivation=allow_surplus_deactivation,
+                               local_groups=local_groups)
 
     def _get_key(self, group_id: int, *, reuse_context: KeyReuseContext | None = None) -> dict[str, Any] | None:
         if self.keys is None:
@@ -1890,6 +1960,53 @@ class Synchronizer:
                 reuse_context.reserved_key_ids.add(key["id"])
         return key
 
+    def _can_deactivate_account_live(self, account: dict[str, Any] | None, group: dict[str, Any] | None,
+                                     local_groups: list[dict[str, Any]], *,
+                                     orphan_inactive_group: bool = False) -> bool:
+        """Re-check live target bindings and group statuses right before disabling an active account."""
+        if not account_is_active(account):
+            return True
+        own_ids = {group["id"]} if group is not None and "id" in group else set()
+        groups_by_id = {row["id"]: row for row in local_groups if "id" in row}
+        if not self.config.dry_run:
+            if orphan_inactive_group:
+                if group is None or "id" not in group:
+                    return False
+                live_group = self.target.request("GET", f"/admin/groups/{group['id']}")
+                if not isinstance(live_group, dict):
+                    return False
+                group["status"] = live_group.get("status", group.get("status"))
+                if live_group.get("status") == "active":
+                    return False
+            if "id" not in account:
+                return False
+            live_account = self.target.request("GET", f"/admin/accounts/{account['id']}")
+            if not isinstance(live_account, dict):
+                return False
+            account["group_ids"] = bound_group_ids(live_account)
+            if "status" in live_account:
+                account["status"] = live_account["status"]
+            if "schedulable" in live_account:
+                account["schedulable"] = live_account["schedulable"]
+            if not account_is_active(account):
+                return True
+        bound = set(bound_group_ids(account))
+        if orphan_inactive_group and bound != own_ids:
+            return False
+        for other_id in sorted(bound - own_ids):
+            other_group = groups_by_id.get(other_id)
+            if other_group is not None and other_group.get("status") == "active":
+                return False
+            if not self.config.dry_run:
+                live_other = self.target.request("GET", f"/admin/groups/{other_id}")
+                if not isinstance(live_other, dict):
+                    return False
+                if other_group is not None and "status" in live_other:
+                    other_group["status"] = live_other["status"]
+                if live_other.get("status") == "active":
+                    return False
+        return True
+
     def _reuse_key(self, group_id: int, name: str, context: KeyReuseContext) -> dict[str, Any] | None:
         """Rebind a tool-owned upstream key not used by any active or selected route.
 
@@ -1906,7 +2023,7 @@ class Synchronizer:
                 key_to_groups.setdefault(mapping["upstream_key_id"], set()).add(int(old_id))
         for item in self.keys:
             item_id, item_gid = item.get("id"), item.get("group_id")
-            if type(item_id) is int and type(item_gid) is int and item.get("name") == self._key_name(item_gid):
+            if type(item_id) is int and type(item_gid) is int and self._key_is_owned(item, owned_ids):
                 key_to_groups.setdefault(item_id, set()).add(item_gid)
         tier1_idle: list[dict[str, Any]] = []
         tier2_surplus: list[tuple[dict[str, Any], list[int]]] = []
@@ -1915,6 +2032,11 @@ class Synchronizer:
             if (item_id in context.reserved_key_ids
                     or not self._key_is_owned(item, owned_ids)
                     or not self._key_can_be_reassigned(item)):
+                continue
+            secret = item.get("key")
+            if (context.reserved_key_digests and isinstance(secret, str) and secret
+                    and "*" not in secret and "..." not in secret
+                    and hashlib.sha256(secret.encode()).hexdigest() in context.reserved_key_digests):
                 continue
             linked = key_to_groups.get(item_id, set())
             if linked & context.reserved_group_ids:
@@ -1930,6 +2052,21 @@ class Synchronizer:
         elif tier2_surplus and context.report is not None:
             for candidate, surplus_links in sorted(
                     tier2_surplus, key=lambda pair: (pair[0].get("status") != "inactive", pair[0]["id"])):
+                safe_to_reclaim = True
+                for old_gid in surplus_links:
+                    old_group, old_account, _ = context.reclaimable_surplus[old_gid]
+                    orphan = old_group is not None and old_group.get("status") != "active"
+                    try:
+                        if not self._can_deactivate_account_live(
+                                old_account, old_group, context.local_groups, orphan_inactive_group=orphan):
+                            safe_to_reclaim = False
+                            break
+                    except SyncError as error:
+                        LOG.warning("回收闲置 Key #%s 前校验账号绑定失败，跳过该候选：%s", candidate["id"], error)
+                        safe_to_reclaim = False
+                        break
+                if not safe_to_reclaim:
+                    continue
                 deactivated_all = True
                 for old_gid in surplus_links:
                     old_group, old_account, old_reason = context.reclaimable_surplus[old_gid]
@@ -1985,9 +2122,9 @@ class Synchronizer:
 
     def _deactivate_route(self, group_id: int, group: dict[str, Any] | None,
                           account: dict[str, Any] | None, *, reason: str,
-                          report: dict[str, Any]) -> bool:
+                          report: dict[str, Any], preserve_account: bool = False) -> bool:
         group_active = group is not None and group.get("status") == "active"
-        account_active = account_is_active(account)
+        account_active = not preserve_account and account_is_active(account)
         if not group_active and not account_active:
             return True
         if self.config.dry_run:
@@ -2017,13 +2154,17 @@ class Synchronizer:
         self.state.save()
         report["actions"].append({"upstream_id": group_id, "action": "deactivated_surplus", "reason": reason})
         self.surplus_deactivated += 1
-        LOG.info("%s：超出平台同步上限，已停用本地分组与转发账号（%s）", group_label(group_id, name), reason)
+        if group_active:
+            LOG.info("%s：超出平台同步上限，已停用本地分组与转发账号（%s）", group_label(group_id, name), reason)
+        else:
+            LOG.info("%s：本地分组已停用，回收闲置 Key 前已停用对应转发账号（%s）", group_label(group_id, name), reason)
         return True
 
     def _deactivate_surplus_groups(self, selected: list[SelectedGroup], ready_ids: set[int],
                                    excluded: dict[int, str], source_by_id: dict[int, dict[str, Any]],
                                    managed_groups: dict[int, dict[str, Any]],
-                                   managed_accounts: dict[int, dict[str, Any]], report: dict[str, Any]) -> None:
+                                   managed_accounts: dict[int, dict[str, Any]], report: dict[str, Any],
+                                   local_groups: list[dict[str, Any]] = ()) -> None:
         """Retire old managed routes on capped platforms once all selected replacements are ready."""
         platforms = self._surplus_platforms(selected, excluded, source_by_id, ready_ids=ready_ids)
         if not platforms:
@@ -2038,7 +2179,16 @@ class Synchronizer:
             if platform not in platforms:
                 continue
             reason = excluded.get(group_id, "no_longer_accessible")
-            self._deactivate_route(group_id, group, account, reason=reason, report=report)
+            try:
+                can_disable_account = self._can_deactivate_account_live(account, group, list(local_groups))
+            except SyncError as error:
+                name = group.get("name") if group else (account.get("name") if account else None)
+                report["errors"].append({"upstream_id": group_id, "name": name,
+                                         "error": f"停用前校验账号绑定失败，保留转发账号：{error}"})
+                LOG.warning("%s：停用前校验账号绑定失败，保留转发账号：%s", group_label(group_id, name), error)
+                can_disable_account = False
+            self._deactivate_route(group_id, group, account, reason=reason, report=report,
+                                   preserve_account=not can_disable_account)
 
     def _enforce_concurrency(self, accounts: list[dict[str, Any]], report: dict[str, Any]) -> None:
         """Final pass: every account this tool owns, disabled ones included, uses the configured concurrency."""
@@ -2283,6 +2433,7 @@ class Synchronizer:
                 patch["credentials"] = credentials
             if patch:
                 self.target.request("PUT", f"/admin/accounts/{account['id']}", patch)
+                account.update({k: v for k, v in patch.items() if k != "credentials"})
                 self.concurrency_fixed += "concurrency" in patch
                 self.endpoints_updated += existing_credentials.get("base_url") != credentials["base_url"]
                 action = "updated"
@@ -2292,6 +2443,7 @@ class Synchronizer:
         if account.get("schedulable") is not True:
             self.target.request("POST", f"/admin/accounts/{account['id']}/schedulable",
                                 {"schedulable": True})
+            account["schedulable"] = True
             if action == "unchanged":
                 action = "updated"
         mapping.update({"local_account_id": account["id"], "upstream_key_id": key["id"],
@@ -2357,6 +2509,7 @@ class Synchronizer:
             "at": datetime.now(timezone.utc).isoformat(), "dry_run": self.config.dry_run,
             "source": self.config.upstream_base, "target": self.config.target_base,
             "source_identity": self.config.effective_upstream_identity_base,
+            "target_identity": self.config.effective_target_identity_base,
             "endpoints_updated": self.endpoints_updated,
             "snapshot_generated_at": providers.get("generated_at"),
             "visible_groups": len(groups), "usable_groups": len(selected),
@@ -2471,6 +2624,9 @@ class Synchronizer:
                         create_payload = {key: value for key, value in payload.items() if key != "status"}
                         create_payload.update({"subscription_type": "standard", "is_exclusive": False})
                         group = self.target.request("POST", "/admin/groups", create_payload)
+                        group.setdefault("status", "active")
+                        local_groups.append(group)
+                        managed_groups[group_id] = group
                         self.state.data["groups"].setdefault(str(group_id), {})["local_group_id"] = group["id"]
                         self.state.save()
                         action["group_result"] = "created"
@@ -2493,6 +2649,7 @@ class Synchronizer:
                         action["pricing_result"] = "updated"
                     if group.get("status") != "active":
                         self.target.request("PUT", f"/admin/groups/{group['id']}", {"status": "active"})
+                        group["status"] = "active"
                         action["group_result"] = "enabled"
                     mapping = self.state.data["groups"].setdefault(str(group_id), {})
                     mapping.update({"local_group_id": group["id"], "last_status": "active",
@@ -2544,7 +2701,7 @@ class Synchronizer:
                                     retiring_platforms=retiring)
             check_cancelled()
             self._deactivate_surplus_groups(selected, ready_ids, excluded, source_by_id,
-                                            managed_groups, managed_accounts, report)
+                                            managed_groups, managed_accounts, report, local_groups=local_groups)
         if not self.config.dry_run:
             check_cancelled()
             updates = []

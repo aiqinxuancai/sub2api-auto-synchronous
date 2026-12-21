@@ -28,6 +28,7 @@ def iso_after(seconds=300):
 
 class FakeSites:
     upstream_prefixes = ("/up", "/up-v2", "/up-v3")
+    target_prefixes = ("/down", "/down-lan", "/down-lan2")
 
     def __init__(self):
         self.groups = [
@@ -90,7 +91,11 @@ class FakeSites:
     @classmethod
     def canonical_path(cls, path):
         prefix, _, suffix = path[1:].partition("/")
-        return "/up/" + suffix if "/" + prefix in cls.upstream_prefixes else path
+        if "/" + prefix in cls.upstream_prefixes:
+            return "/up/" + suffix
+        if "/" + prefix in cls.target_prefixes:
+            return "/down/" + suffix
+        return path
 
     def error_reason(self, status, raw_path):
         path = self.canonical_path(urlsplit(raw_path).path)
@@ -1653,6 +1658,120 @@ class SyncIntegrationTests(unittest.TestCase):
         serialized = json.dumps(report)
         for secret in ("test-password", "test-admin-key", self.fake.keys[0]["key"], "up-token"):
             self.assertNotIn(secret, serialized)
+
+    def test_target_identity_preserves_target_id_state_and_reuses_keys_across_url_change(self):
+        self.cycle()
+        original_target = self.config.target_base
+        original_target_id = Synchronizer(self.config, State(self.config)).target_id
+        self.assertEqual(len(self.fake.keys), 1)
+        old_group = self.synced_group(7)
+        old_account = self.synced_account(7)
+        old_group["status"] = "inactive"
+        old_account.update(status="inactive", schedulable=False)
+
+        self.config = replace(self.config, target_base=original_target + "-lan", target_identity_base=original_target)
+        self.fake.healthy_group_ids = {8}
+        self.fake.key_count_limit = True
+        self.fake.requests.clear()
+
+        report = self.cycle()
+        self.assertEqual(Synchronizer(self.config, State(self.config)).target_id, original_target_id)
+        self.assertEqual((report["errors"], report["pending"], report["reused_upstream_keys"]), ([], 0, 1))
+        self.assertEqual(len(self.fake.keys), 1)
+        self.assertEqual(self.fake.keys[0]["name"], f"sub2api-sync-{original_target_id}-g8")
+        self.assertFalse(any(m == "POST" and p.endswith("/keys") for m, p, _ in self.fake.requests))
+
+    def test_reuses_key_from_inactive_group_with_orphaned_active_account(self):
+        self.fake.healthy_group_ids = {7}
+        self.cycle()
+        old_group = self.synced_group(7)
+        old_account = self.synced_account(7)
+        # User manually disabled only the local group while leaving its forwarding account active.
+        old_group["status"] = "inactive"
+        self.config.sync_limits = {"openai": 0}
+        self.fake.healthy_group_ids = {8}
+        self.fake.key_count_limit = True
+        self.fake.requests.clear()
+
+        report = self.cycle()
+        self.assertEqual((report["errors"], report["pending"], report["reused_upstream_keys"]), ([], 0, 1))
+        self.assertEqual((old_account["status"], old_account["schedulable"]), ("inactive", False))
+        self.assertEqual(len(self.fake.keys), 1)
+        self.assertEqual(self.fake.keys[0]["group_id"], 8)
+
+        # If the active account is ALSO bound to another active group (id=1), it must NOT be reclaimed
+        # on EITHER an uncapped OR a capped platform (F4).
+        group8 = self.synced_group(8)
+        acct8 = self.synced_account(8)
+        group8["status"] = "inactive"
+        acct8["group_ids"] = [group8["id"], 1]  # group #1 is active manual group
+        self.fake.healthy_group_ids = {9}
+        for limit in (0, 1):
+            with self.subTest(limit=limit):
+                self.config.sync_limits = {"openai": limit}
+                report2 = self.cycle()
+                self.assertEqual((report2["pending"], report2["reused_upstream_keys"]), (1, 0))
+                self.assertEqual(acct8["status"], "active")
+                self.assertEqual(self.fake.keys[0]["group_id"], 8)
+
+        # F3: an owned Key currently pointing on upstream at an active reserved group (even with a stale name)
+        # must NEVER be reclaimed.
+        group8["status"] = "active"
+        acct8["group_ids"] = [group8["id"]]
+        self.fake.keys[0]["name"] = f"sub2api-sync-{Synchronizer(self.config, State(self.config)).target_id}-g7"
+        self.fake.keys[0]["group_id"] = 8
+        state_f3 = State(self.config)
+        state_f3.data["groups"]["7"] = {"local_group_id": old_group["id"], "upstream_key_id": self.fake.keys[0]["id"]}
+        state_f3.data["groups"]["8"].pop("upstream_key_id", None)
+        state_f3.save()
+        self.config.sync_limits = {"openai": 0}
+        self.fake.healthy_group_ids = {9}
+        report3 = self.cycle()
+        self.assertEqual((report3["pending"], report3["reused_upstream_keys"]), (1, 0))
+        self.assertEqual(self.fake.keys[0]["group_id"], 8)
+
+    def test_live_group_activation_and_concurrent_binding_protect_shared_accounts(self):
+        # F4a: group 8 starts inactive while group 7's account is shared with [group7, group8].
+        # In a capped sync activating group 8, surplus cleanup for group 7 must see group 8's live
+        # active status and preserve the shared account.
+        self.fake.healthy_group_ids = {7, 8}
+        self.cycle()
+        group7, acct7 = self.synced_group(7), self.synced_account(7)
+        group8 = self.synced_group(8)
+        group8["status"] = "inactive"
+        acct7["group_ids"] = [group7["id"], group8["id"]]
+        self.config.sync_limits = {"openai": 1}
+        self.fake.healthy_group_ids = {8}
+        report = self.cycle()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(group8["status"], "active")
+        self.assertEqual(group7["status"], "inactive")
+        self.assertEqual((acct7["status"], acct7["schedulable"]), ("active", True))
+
+        # F4b: on the inactive-group orphan key reclamation path, if a concurrent binding to active
+        # group #1 is added AFTER initial inventory read, live re-check must abort reclamation and
+        # keep the account active and its Key bound to group 7.
+        self.fake.key_count_limit = True
+        self.config.sync_limits = {"openai": 0}
+        acct7["group_ids"] = [group7["id"]]
+        original_handle = self.fake.handle
+        injected = False
+
+        def handle_with_concurrent_bind(method, path, headers, body):
+            nonlocal injected
+            if not injected and method == "GET" and path == f"/down/api/v1/admin/accounts/{acct7['id']}":
+                injected = True
+                acct7["group_ids"] = [group7["id"], 1]
+            return original_handle(method, path, headers, body)
+
+        self.fake.healthy_group_ids = {9}
+        with patch.object(self.fake, "handle", side_effect=handle_with_concurrent_bind):
+            report2 = self.cycle()
+        self.assertTrue(injected)
+        self.assertEqual((report2["pending"], report2["reused_upstream_keys"]), (1, 0))
+        self.assertEqual((acct7["status"], acct7["schedulable"]), ("active", True))
+        key7 = next(row for row in self.fake.keys if row["group_id"] == 7)
+        self.assertEqual(key7["group_id"], 7)
 
     def test_invalid_rate_is_rejected_before_any_mutation(self):
         for value in ("NaN", "Infinity", -1, "bad"):

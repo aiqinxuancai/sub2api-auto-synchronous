@@ -2147,6 +2147,61 @@ class WebTests(unittest.TestCase):
             set_cancel_token(None)
             self.service.save_config({"request_interval": 0.0, "timeout": 30})
 
+    def test_same_site_target_lan_switch_and_target_identity_recovery_reuse_keys(self):
+        self.sites.fake.healthy_group_ids = {7}
+        self.assertEqual(self.job("/jobs/sync")["status"], "success")
+        self.assertEqual(self.job("/jobs/refresh-users")["status"], "success")
+        self.service.save_quota_rule({"enabled": True, "scope": "selected", "user_ids": [2], "amount": 50})
+        original_profile = self.service.config().state_file
+        original_target = self.service.public_config()["target_base"]
+        self.assertEqual(self.client.get("/api/overview").json()["stats"]["keys"], 1)
+
+        # Disable local group 7 (leaving account active -> orphaned active account) and switch target to LAN URL.
+        self.sites.fake.local_groups[-1]["status"] = "inactive"
+        switched = self.client.put("/api/config", json={"target_base": self.sites.base + "/down-lan"}, headers=self.headers)
+        self.assertEqual(switched.status_code, 200, switched.text)
+        self.assertEqual(switched.json()["target_base"], self.sites.base + "/down-lan")
+        self.assertEqual(switched.json()["target_identity_base"], original_target)
+        self.assertEqual(self.service.config().state_file, original_profile)
+        self.assertTrue(self.service.store.get("quota_rule")["enabled"])
+        self.assertTrue(self.service.store.get("users"))
+
+        # Syncing healthy group 8 under key_count_limit reuses the old key seamlessly via the preserved target_id!
+        self.sites.fake.healthy_group_ids = {8}
+        self.sites.fake.key_count_limit = True
+        reused_sync = self.job("/jobs/sync")
+        self.assertEqual(reused_sync["status"], "success", reused_sync)
+        self.assertEqual((reused_sync["result"]["pending"], reused_sync["result"]["reused_keys"]), (0, 1))
+        self.assertEqual(self.client.get("/api/overview").json()["stats"]["keys"], 1)
+
+        # Simulate switching to new_site target URL, discovering local groups with 0 keys, then adopting via API.
+        split = self.client.put("/api/config", json={
+            "target_base": self.sites.base + "/down-lan2", "target_site_mode": "new_site",
+        }, headers=self.headers)
+        self.assertEqual(split.status_code, 200, split.text)
+        self.assertNotEqual(self.service.config().state_file, original_profile)
+        self.sites.fake.healthy_group_ids = {9}
+        blocked = self.job("/jobs/sync")
+        self.assertEqual(blocked["result"]["pending"], 1)
+        overview = self.client.get("/api/overview").json()
+        self.assertEqual(overview["stats"]["keys"], 0)
+        self.assertFalse(overview["target_identity"]["has_keys"])
+        self.assertEqual(overview["target_identity"]["candidates"][0]["identity_base"], original_target)
+        self.assertGreaterEqual(overview["target_identity"]["candidates"][0]["matched_groups"], 1)
+
+        adopted = self.client.put("/api/config", json={
+            "target_identity_base": original_target,
+            "expected_config": {
+                "upstream_base": overview["config"]["upstream_base"],
+                "upstream_email": overview["config"]["upstream_email"],
+                "target_base": overview["config"]["target_base"],
+                "revision": overview["config_revision"],
+            },
+        }, headers=self.headers)
+        self.assertEqual(adopted.status_code, 200, adopted.text)
+        self.assertEqual(self.service.config().state_file, original_profile)
+        self.assertTrue(self.client.get("/api/overview").json()["target_identity"]["has_keys"])
+
 
 if __name__ == "__main__":
     unittest.main()
