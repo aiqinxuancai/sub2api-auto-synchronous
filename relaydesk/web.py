@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -14,12 +15,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from sync_sub2api import SyncError
 from .rules import CADENCE
-from .service import Service
+from .service import JobsBusyError, Service
 
 COOKIE = "flow_session"
 STATIC = Path(__file__).parent / "static"
@@ -51,6 +52,14 @@ def create_app(directory=None, *, service=None, start_scheduler=True):
     @app.get("/healthz")
     def health():
         return {"status": "ok"}
+
+    @app.exception_handler(JobsBusyError)
+    async def jobs_busy_error(request, error):
+        return JSONResponse({
+            "error": request.app.state.service.redact(error),
+            "code": "JOBS_RUNNING",
+            "active_jobs": error.active_jobs,
+        }, status_code=409)
 
     @app.exception_handler(SyncError)
     async def sync_error(request, error):
@@ -87,6 +96,8 @@ def create_app(directory=None, *, service=None, start_scheduler=True):
             "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+        elif request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
     def current(request: Request):
@@ -178,7 +189,7 @@ def create_app(directory=None, *, service=None, start_scheduler=True):
 
     @app.put("/api/config")
     async def save_config(request: Request, manager=Depends(current)):
-        return manager.save_config(await payload(request))
+        return await asyncio.to_thread(manager.save_config, await payload(request))
 
     @app.get("/api/groups")
     def groups(manager=Depends(current)):
@@ -288,13 +299,10 @@ def create_app(directory=None, *, service=None, start_scheduler=True):
         body = await payload(request)
         if body.get("confirm") is not True or not isinstance(body.get("rule"), dict):
             raise SyncError("请确认本次重置的成员范围和金额")
-        rule = manager.save_quota_rule(body["rule"], persist=False)
-        if rule["scope"] == "selected" and not rule["user_ids"]:
-            raise SyncError("请至少选择一位成员")
         key = body.get("request_key")
         if key is not None and (not isinstance(key, str) or not 8 <= len(key) <= 100):
             raise SyncError("重置请求标识无效")
-        return {"job_id": manager.submit("quota_reset", {"rule": rule}, "manual-reset:" + key if key else None)}
+        return {"job_id": manager.submit_quota_reset(body["rule"], key, body.get("expected_target_base"))}
 
     @app.get("/api/logs")
     def logs(after: int = 0, level: str = "", search: str = "", manager=Depends(current)):
@@ -302,9 +310,15 @@ def create_app(directory=None, *, service=None, start_scheduler=True):
             raise SyncError("日志级别无效")
         return {"items": manager.store.logs(max(0, after), level or None, search[:200])}
 
+    def _asset_version(name: str) -> str:
+        return hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:10]
+
     @app.get("/")
     def index():
-        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        for name in ("styles.css", "app.js"):
+            html = html.replace(f"/static/{name}", f"/static/{name}?v={_asset_version(name)}", 1)
+        return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app

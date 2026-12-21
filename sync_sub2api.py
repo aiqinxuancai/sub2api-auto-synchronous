@@ -8,14 +8,20 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
+import http.client
+import io
 import ipaddress
 import json
 import logging
 import math
 import os
 import re
+import select
 import signal
+import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -62,6 +68,101 @@ def progress_request(role: str = "", method: str = "", path: str = "") -> None:
 
 class SyncError(Exception):
     """A diagnostic that is safe to display without exposing credentials."""
+
+
+class JobCancelled(Exception):
+    """Cooperative cancellation signal; intentionally NOT a SyncError so per-item handlers never swallow it."""
+
+
+_REAL_SLEEP = time.sleep
+_CANCEL_STATE = threading.local()
+_SOCKET_POLL_SLICE = 0.2
+_DNS_SLOTS = threading.Semaphore(8)
+_CONNECT_IN_PROGRESS = {
+    code for code in (
+        getattr(errno, "EINPROGRESS", None),
+        getattr(errno, "EWOULDBLOCK", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "WSAEWOULDBLOCK", None),
+        getattr(errno, "WSAEINPROGRESS", None),
+        getattr(errno, "WSAEALREADY", None),
+    ) if code is not None
+}
+
+
+def _close_socket_quietly(sock: socket.socket | None) -> None:
+    if sock is None:
+        return
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class CancellationToken:
+    """Thread-safe cooperative cancellation flag shared by a single worker job."""
+
+    def __init__(self):
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self.reason = "已停止任务以便保存配置"
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def raise_if_cancelled(self) -> None:
+        if self._event.is_set():
+            raise JobCancelled(self.reason)
+
+    def wait(self, seconds: float) -> bool:
+        return self._event.wait(seconds)
+
+    def cancel(self, reason: str | None = None) -> None:
+        with self._lock:
+            if reason:
+                self.reason = reason
+            self._event.set()
+
+
+def set_cancel_token(token: CancellationToken | None) -> None:
+    _CANCEL_STATE.token = token
+    _CANCEL_STATE.defer_depth = 0
+
+
+@contextlib.contextmanager
+def defer_cancellation():
+    """Defer cooperative cancellation during atomic mutation + local receipt/state commit sections."""
+    depth = getattr(_CANCEL_STATE, "defer_depth", 0)
+    _CANCEL_STATE.defer_depth = depth + 1
+    try:
+        yield
+    finally:
+        _CANCEL_STATE.defer_depth = depth
+
+
+def _active_cancel_token() -> CancellationToken | None:
+    if getattr(_CANCEL_STATE, "defer_depth", 0) > 0:
+        return None
+    return getattr(_CANCEL_STATE, "token", None)
+
+
+def check_cancelled() -> None:
+    token = _active_cancel_token()
+    if token is not None:
+        token.raise_if_cancelled()
+
+
+def sleep_interruptible(seconds: float) -> None:
+    check_cancelled()
+    if seconds <= 0:
+        return
+    token = _active_cancel_token()
+    if token is None or time.sleep is not _REAL_SLEEP:
+        time.sleep(seconds)
+        check_cancelled()
+        return
+    if token.wait(seconds):
+        raise JobCancelled(token.reason)
 
 
 class ProviderCountError(SyncError):
@@ -429,6 +530,317 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _resolved_timeout(timeout) -> float | None:
+    if timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
+        return socket.getdefaulttimeout()
+    return timeout
+
+
+def _connect_interruptible(sock: socket.socket, sa, timeout: float | None,
+                           cancel_token: CancellationToken) -> None:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    sock.setblocking(False)
+    err = sock.connect_ex(sa)
+    if err in _CONNECT_IN_PROGRESS:
+        while True:
+            cancel_token.raise_if_cancelled()
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out")
+                step = min(_SOCKET_POLL_SLICE, remaining)
+            else:
+                step = _SOCKET_POLL_SLICE
+            _, writable, errored = select.select([], [sock], [sock], step)
+            if writable or errored:
+                err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                break
+    if err != 0:
+        raise OSError(err, os.strerror(err))
+    sock.settimeout(timeout)
+
+
+def _resolve_address_interruptible(host: str, port, timeout: float | None,
+                                   cancel_token: CancellationToken):
+    cancel_token.raise_if_cancelled()
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        pass
+    else:
+        return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not _DNS_SLOTS.acquire(blocking=False):
+        raise OSError("DNS 解析繁忙，请稍后重试")
+    done = threading.Event()
+    outcome: dict[str, Any] = {}
+
+    def lookup():
+        try:
+            outcome["result"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        except OSError as exc:
+            outcome["error"] = exc
+        finally:
+            done.set()
+            _DNS_SLOTS.release()
+
+    try:
+        threading.Thread(target=lookup, name="flow-dns", daemon=True).start()
+    except BaseException:
+        _DNS_SLOTS.release()
+        raise
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while not done.is_set():
+        cancel_token.raise_if_cancelled()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("timed out")
+            step = min(_SOCKET_POLL_SLICE, remaining)
+        else:
+            step = _SOCKET_POLL_SLICE
+        done.wait(step)
+    cancel_token.raise_if_cancelled()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
+
+
+def _create_abortable_connection(address, timeout, source_address, cancel_token: CancellationToken):
+    cancel_token.raise_if_cancelled()
+    resolved_timeout = _resolved_timeout(timeout)
+    host, port = address
+    err = None
+    for res in _resolve_address_interruptible(host, port, resolved_timeout, cancel_token):
+        cancel_token.raise_if_cancelled()
+        af, socktype, proto, _, sa = res
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if source_address:
+                sock.bind(source_address)
+            _connect_interruptible(sock, sa, resolved_timeout, cancel_token)
+            return sock
+        except JobCancelled:
+            _close_socket_quietly(sock)
+            raise
+        except OSError as exc:
+            err = exc
+            _close_socket_quietly(sock)
+            cancel_token.raise_if_cancelled()
+    if err is not None:
+        raise err
+    raise OSError("getaddrinfo returns an empty list")
+
+
+class _AbortableSocket:
+    """Timeout-sliced socket proxy for read-only GET requests; exits within <=0.2s on cancellation."""
+
+    def __init__(self, sock: socket.socket, cancel_token: CancellationToken, timeout: float | None):
+        self._sock = sock
+        self._token = cancel_token
+        self._timeout = timeout
+        self._io_refs = 0
+        self._closed = False
+
+    def _slice_timeout(self, deadline: float | None) -> float:
+        if deadline is None:
+            return _SOCKET_POLL_SLICE
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        return min(_SOCKET_POLL_SLICE, remaining)
+
+    def _deadline(self) -> float | None:
+        return None if self._timeout is None else time.monotonic() + self._timeout
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        deadline = self._deadline()
+        while True:
+            self._token.raise_if_cancelled()
+            self._sock.settimeout(self._slice_timeout(deadline))
+            try:
+                return self._sock.recv(bufsize, flags)
+            except TimeoutError:
+                self._token.raise_if_cancelled()
+
+    def recv_into(self, buffer, nbytes: int = 0, flags: int = 0) -> int:
+        deadline = self._deadline()
+        while True:
+            self._token.raise_if_cancelled()
+            self._sock.settimeout(self._slice_timeout(deadline))
+            try:
+                return self._sock.recv_into(buffer, nbytes, flags)
+            except TimeoutError:
+                self._token.raise_if_cancelled()
+
+    def send(self, data, flags: int = 0) -> int:
+        deadline = self._deadline()
+        while True:
+            self._token.raise_if_cancelled()
+            self._sock.settimeout(self._slice_timeout(deadline))
+            try:
+                return self._sock.send(data, flags)
+            except TimeoutError:
+                self._token.raise_if_cancelled()
+
+    def sendall(self, data, flags: int = 0) -> None:
+        view = memoryview(data)
+        if view.ndim != 1 or view.format != "B":
+            view = view.cast("B")
+        deadline = self._deadline()
+        while view:
+            self._token.raise_if_cancelled()
+            self._sock.settimeout(self._slice_timeout(deadline))
+            try:
+                sent = self._sock.send(view, flags)
+            except TimeoutError:
+                self._token.raise_if_cancelled()
+                continue
+            if sent == 0:
+                raise ConnectionResetError("socket connection broken")
+            view = view[sent:]
+
+    def makefile(self, mode="r", buffering=None, *, encoding=None, errors=None, newline=None):
+        if not set(mode) <= {"r", "w", "b"}:
+            raise ValueError(f"invalid mode {mode!r} (only r, w, b allowed)")
+        writing = "w" in mode
+        reading = "r" in mode or not writing
+        binary = "b" in mode
+        rawmode = ("r" if reading else "") + ("w" if writing else "")
+        raw = socket.SocketIO(self, rawmode)
+        self._io_refs += 1
+        if buffering is None or buffering < 0:
+            buffering = io.DEFAULT_BUFFER_SIZE
+        if buffering == 0:
+            if not binary:
+                raise ValueError("unbuffered streams must be binary")
+            return raw
+        if reading and writing:
+            buf = io.BufferedRWPair(raw, raw, buffering)
+        elif reading:
+            buf = io.BufferedReader(raw, buffering)
+        else:
+            buf = io.BufferedWriter(raw, buffering)
+        if binary:
+            return buf
+        text = io.TextIOWrapper(buf, io.text_encoding(encoding), errors, newline)
+        text.mode = mode
+        return text
+
+    def _decref_socketios(self) -> None:
+        if self._io_refs > 0:
+            self._io_refs -= 1
+        if self._closed and self._io_refs <= 0:
+            self._sock.close()
+
+    def close(self) -> None:
+        self._closed = True
+        if self._io_refs <= 0:
+            self._sock.close()
+
+    def settimeout(self, value: float | None) -> None:
+        self._timeout = value
+
+    def gettimeout(self) -> float | None:
+        return self._timeout
+
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
+    def shutdown(self, how: int) -> None:
+        self._sock.shutdown(how)
+
+    def __getattr__(self, name: str):
+        return getattr(self._sock, name)
+
+
+def _handshake_interruptible(ssl_sock: ssl.SSLSocket, timeout: float | None,
+                             cancel_token: CancellationToken) -> None:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        cancel_token.raise_if_cancelled()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("timed out")
+            step = min(_SOCKET_POLL_SLICE, remaining)
+        else:
+            step = _SOCKET_POLL_SLICE
+        ssl_sock.settimeout(step)
+        try:
+            ssl_sock.do_handshake()
+            return
+        except TimeoutError:
+            cancel_token.raise_if_cancelled()
+        except ssl.SSLWantReadError:
+            select.select([ssl_sock], [], [], step)
+        except ssl.SSLWantWriteError:
+            select.select([], [ssl_sock], [], step)
+
+
+class _AbortableHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, blocksize=8192, *, cancel_token: CancellationToken):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address, blocksize=blocksize)
+        self._cancel_token = cancel_token
+
+    def connect(self):
+        resolved_timeout = _resolved_timeout(self.timeout)
+        raw_sock = _create_abortable_connection(
+            (self.host, self.port), resolved_timeout, self.source_address, self._cancel_token)
+        self.sock = _AbortableSocket(raw_sock, self._cancel_token, resolved_timeout)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _AbortableHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, *, context=None, blocksize=8192, cancel_token: CancellationToken):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address,
+                         context=context, blocksize=blocksize)
+        self._cancel_token = cancel_token
+
+    def connect(self):
+        resolved_timeout = _resolved_timeout(self.timeout)
+        raw_sock = _create_abortable_connection(
+            (self.host, self.port), resolved_timeout, self.source_address, self._cancel_token)
+        self.sock = _AbortableSocket(raw_sock, self._cancel_token, resolved_timeout)
+        if self._tunnel_host:
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        wrapped = None
+        try:
+            wrapped = self._context.wrap_socket(
+                raw_sock, server_hostname=server_hostname, do_handshake_on_connect=False)
+            _handshake_interruptible(wrapped, resolved_timeout, self._cancel_token)
+        except BaseException:
+            _close_socket_quietly(wrapped or raw_sock)
+            self.sock = None
+            raise
+        self.sock = _AbortableSocket(wrapped, self._cancel_token, resolved_timeout)
+
+
+class _AbortableHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        token = _active_cancel_token()
+        if req.get_method() != "GET" or token is None:
+            return super().http_open(req)
+        token.raise_if_cancelled()
+        return self.do_open(lambda host, **kwargs: _AbortableHTTPConnection(host, cancel_token=token, **kwargs), req)
+
+
+class _AbortableHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        token = _active_cancel_token()
+        if req.get_method() != "GET" or token is None:
+            return super().https_open(req)
+        token.raise_if_cancelled()
+        return self.do_open(lambda host, **kwargs: _AbortableHTTPSConnection(host, cancel_token=token, **kwargs),
+                            req, context=self._context)
+
+
 class Client:
     def __init__(self, config: Config, state: State, role: str):
         self.config, self.state, self.role = config, state, role
@@ -437,7 +849,7 @@ class Client:
         self.email = getattr(config, role + "_email")
         self.password = getattr(config, role + "_password")
         self.admin_key = config.target_admin_api_key if role == "target" else ""
-        self.opener = urllib.request.build_opener(NoRedirect())
+        self.opener = urllib.request.build_opener(NoRedirect(), _AbortableHTTPHandler(), _AbortableHTTPSHandler())
         access_token = getattr(config, role + "_access_token")
         refresh_token = getattr(config, role + "_refresh_token")
         self._configured_token_digest = _config_token_digest(access_token, refresh_token)
@@ -459,8 +871,15 @@ class Client:
         self.last_request_at = 0.0
         self.idempotency_key = ""
 
+    def wait_pacing(self) -> None:
+        delay = self.config.request_interval - (time.monotonic() - self.last_request_at)
+        if delay > 0:
+            sleep_interruptible(min(delay, 60))
+        check_cancelled()
+
     def _raw(self, method: str, path: str, payload: Any = None,
              headers: dict[str, str] | None = None, site_path: bool = False) -> Any:
+        check_cancelled()
         url = (self.base if site_path else self.api) + path
         request_headers = {"User-Agent": USER_AGENT, "Accept": "application/json",
                            "Accept-Language": "zh-CN"}
@@ -472,42 +891,51 @@ class Client:
             body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
             request_headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
-        delay = self.config.request_interval - (time.monotonic() - self.last_request_at)
-        if delay > 0:
-            time.sleep(min(delay, 60))
+        self.wait_pacing()
         self.last_request_at = time.monotonic()
         progress_request(self.role, method, path)
         try:
-            with self.opener.open(request, timeout=self.config.timeout) as response:
-                raw = response.read(MAX_BODY_BYTES + 1)
-                if len(raw) > MAX_BODY_BYTES:
-                    raise SyncError("接口响应超过 32 MiB")
-                if response.headers.get("Date"):
-                    try:
-                        self.server_time = parsedate_to_datetime(response.headers["Date"])
-                    except (ValueError, TypeError):
-                        pass
-        except urllib.error.HTTPError as error:
-            retry_after = 0.0
-            retry_header = error.headers.get("Retry-After", "")
             try:
-                retry_after = max(0, float(retry_header))
-            except ValueError:
+                with self.opener.open(request, timeout=self.config.timeout) as response:
+                    raw = response.read(MAX_BODY_BYTES + 1)
+                    if len(raw) > MAX_BODY_BYTES:
+                        raise SyncError("接口响应超过 32 MiB")
+                    if response.headers.get("Date"):
+                        try:
+                            self.server_time = parsedate_to_datetime(response.headers["Date"])
+                        except (ValueError, TypeError):
+                            pass
+            except urllib.error.HTTPError as error:
+                retry_after = 0.0
+                retry_header = error.headers.get("Retry-After", "")
                 try:
-                    retry_after = max(0, (parsedate_to_datetime(retry_header)
-                                          - datetime.now(timezone.utc)).total_seconds())
-                except (TypeError, ValueError):
-                    pass
-            try:
-                data = json.loads(error.read(65536))
-                code = data.get("reason") or data.get("code") or ""
-            except (ValueError, AttributeError):
-                code = ""
-            finally:
-                error.close()
-            raise APIError(error.code, method, path, code, retry_after) from None
-        except (OSError, urllib.error.URLError):
-            raise SyncError(f"{self.role}: {method} {path.split('?')[0]} 连接失败或超时") from None
+                    retry_after = max(0, float(retry_header))
+                except ValueError:
+                    try:
+                        retry_after = max(0, (parsedate_to_datetime(retry_header)
+                                              - datetime.now(timezone.utc)).total_seconds())
+                    except (TypeError, ValueError):
+                        pass
+                try:
+                    data = json.loads(error.read(65536))
+                    code = data.get("reason") or data.get("code") or ""
+                except (ValueError, AttributeError):
+                    code = ""
+                except (OSError, http.client.HTTPException):
+                    if method == "GET":
+                        check_cancelled()
+                    code = ""
+                finally:
+                    error.close()
+                raise APIError(error.code, method, path, code, retry_after) from None
+            except (OSError, urllib.error.URLError, http.client.HTTPException):
+                if method == "GET":
+                    check_cancelled()
+                raise SyncError(f"{self.role}: {method} {path.split('?')[0]} 连接失败或超时") from None
+            except ValueError:
+                if method == "GET":
+                    check_cancelled()
+                raise
         finally:
             progress_request()
         try:
@@ -574,6 +1002,7 @@ class Client:
         if self.role == "upstream" and method == "DELETE" and path.startswith("/keys"):
             raise SyncError("上游 Key 保留策略禁止删除密钥")
         for attempt in range(self.config.rate_limit_retries + 1):
+            check_cancelled()
             try:
                 return self._authorized_request(method, path, payload, site_path)
             except APIError as error:
@@ -584,13 +1013,14 @@ class Client:
                 LOG.info("%s %s %s 已限流，%.0f 秒后重试", self.role, method,
                          path.split("?")[0], delay)
                 # Retry only explicit 429 rejections, never ambiguous mutation failures.
-                time.sleep(delay)
+                sleep_interruptible(delay)
         raise SyncError("限流重试失败")
 
     def list_all(self, path: str) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen: set[int] = set()
         for page in range(1, 10001):
+            check_cancelled()
             separator = "&" if "?" in path else "?"
             data = self.request("GET", f"{path}{separator}page={page}&page_size=100")
             if isinstance(data, list):
@@ -1107,12 +1537,16 @@ class Synchronizer:
                               changed_fields(group, desired), account_fields)
 
     def apply_billing(self, group: dict[str, Any], account: dict[str, Any] | None, refresh: BillingRefresh) -> None:
-        if refresh.group_fields:
-            self.target.request("PUT", f"/admin/groups/{group['id']}", refresh.group_fields)
-            group.update(refresh.group_fields)
-        if account is not None and refresh.account_fields:
-            self.target.request("PUT", f"/admin/accounts/{account['id']}", refresh.account_fields)
-            account.update(refresh.account_fields)
+        if not refresh.changed:
+            return
+        self.target.wait_pacing()
+        with defer_cancellation():
+            if refresh.group_fields:
+                self.target.request("PUT", f"/admin/groups/{group['id']}", refresh.group_fields)
+                group.update(refresh.group_fields)
+            if account is not None and refresh.account_fields:
+                self.target.request("PUT", f"/admin/accounts/{account['id']}", refresh.account_fields)
+                account.update(refresh.account_fields)
         self.pricing_updated += "model_pricing" in refresh.group_fields
         self.billing_refreshed += refresh.changed
 
@@ -1560,17 +1994,19 @@ class Synchronizer:
             report["actions"].append({"upstream_id": group_id, "action": "deactivate_surplus", "reason": reason})
             return True
         name = group.get("name") if group else (account.get("name") if account else None)
+        self.target.wait_pacing()
         try:
-            if group_active:
-                self.target.request("PUT", f"/admin/groups/{group['id']}", {"status": "inactive"})
-                group["status"] = "inactive"
-            if account_active:
-                if account.get("status") != "inactive":
-                    self.target.request("PUT", f"/admin/accounts/{account['id']}", {"status": "inactive"})
-                if account.get("schedulable") is not False:
-                    self.target.request("POST", f"/admin/accounts/{account['id']}/schedulable",
-                                        {"schedulable": False})
-                account.update(status="inactive", schedulable=False)
+            with defer_cancellation():
+                if group_active:
+                    self.target.request("PUT", f"/admin/groups/{group['id']}", {"status": "inactive"})
+                    group["status"] = "inactive"
+                if account_active:
+                    if account.get("status") != "inactive":
+                        self.target.request("PUT", f"/admin/accounts/{account['id']}", {"status": "inactive"})
+                    if account.get("schedulable") is not False:
+                        self.target.request("POST", f"/admin/accounts/{account['id']}/schedulable",
+                                            {"schedulable": False})
+                    account.update(status="inactive", schedulable=False)
         except SyncError as error:
             report["errors"].append({"upstream_id": group_id, "name": name,
                                      "error": f"超出数量上限的旧分组停用失败：{error}"})
@@ -1594,6 +2030,7 @@ class Synchronizer:
             return
         selected_ids = {group.source["id"] for group in selected}
         for group_id in sorted(set(managed_groups) | set(managed_accounts)):
+            check_cancelled()
             if group_id in selected_ids:
                 continue
             group, account = managed_groups.get(group_id), managed_accounts.get(group_id)
@@ -1608,6 +2045,7 @@ class Synchronizer:
         owned = re.compile(r"\[sub2api-(?:sync|lowcost|bestsource):" + re.escape(self.source_id) + r":")
         wanted = self.config.concurrency
         for account in accounts:
+            check_cancelled()
             current = account.get("concurrency")
             if current == wanted or not owned.search(account.get("notes") or ""):
                 continue
@@ -1632,6 +2070,7 @@ class Synchronizer:
         groups_by_id = {group["id"]: group for group in local_groups}
         changed = False
         for account in accounts:
+            check_cancelled()
             old_base = (account.get("credentials") or {}).get("base_url")
             if (not account_is_active(account) or account.get("type") != "apikey"
                     or old_base == self.config.upstream_base):
@@ -1750,6 +2189,7 @@ class Synchronizer:
         if targets:
             progress(f"检查 {len(targets)} 个保留分组的模型、倍率与价格")
         for group_id in targets:
+            check_cancelled()
             group, source = managed_groups[group_id], sources[group_id]
             account = managed_accounts.get(group_id)
             label = group_label(group_id, source.get("name"))
@@ -1869,6 +2309,7 @@ class Synchronizer:
         providers_path = self.config.providers_path + separator + "range=1h&include_media=false"
         platforms = self.config.sync_platforms if retry_platforms is None else set(retry_platforms)
         for attempt in range(len(PROVIDERS_RETRY_DELAYS) + 1):
+            check_cancelled()
             progress("读取供应商大厅数据" if not attempt else
                      f"重新读取供应商大厅数据（重试 {attempt}/{len(PROVIDERS_RETRY_DELAYS)}）")
             providers = self.upstream.request("GET", providers_path, site_path=True)
@@ -1903,7 +2344,7 @@ class Synchronizer:
             delay = PROVIDERS_RETRY_DELAYS[attempt]
             LOG.info("%s，%d 秒后自动重试（%d/%d）", reason, delay, attempt + 1, len(PROVIDERS_RETRY_DELAYS))
             progress(f"{reason}，等待 {delay} 秒后重试（{attempt + 1}/{len(PROVIDERS_RETRY_DELAYS)}）")
-            time.sleep(delay)
+            sleep_interruptible(delay)
         # Exhausted probe refreshes remain excluded; stale/invalid snapshots still fail closed.
         select_usable(groups, rates or {}, providers, self.config, self.upstream.server_time)
         return groups, rates or {}, providers
@@ -1995,6 +2436,7 @@ class Synchronizer:
         ready_ids: set[int] = set()
         halted = False
         for index, selected_group in enumerate(selected):
+            check_cancelled()
             group_id = selected_group.source["id"]
             group = managed_groups.get(group_id)
             account = managed_accounts.get(group_id)
@@ -2023,44 +2465,46 @@ class Synchronizer:
                     if group is not None:
                         preserved.append(group_id)
                     continue
-                if group is None:
-                    create_payload = {key: value for key, value in payload.items() if key != "status"}
-                    create_payload.update({"subscription_type": "standard", "is_exclusive": False})
-                    group = self.target.request("POST", "/admin/groups", create_payload)
-                    self.state.data["groups"].setdefault(str(group_id), {})["local_group_id"] = group["id"]
+                self.target.wait_pacing()
+                with defer_cancellation():
+                    if group is None:
+                        create_payload = {key: value for key, value in payload.items() if key != "status"}
+                        create_payload.update({"subscription_type": "standard", "is_exclusive": False})
+                        group = self.target.request("POST", "/admin/groups", create_payload)
+                        self.state.data["groups"].setdefault(str(group_id), {})["local_group_id"] = group["id"]
+                        self.state.save()
+                        action["group_result"] = "created"
+                        group_patch = {}
+                    else:
+                        if group.get("platform") != selected_group.source["platform"]:
+                            raise SyncError(f"上游分组 {group_id}: 平台发生变化，请人工确认映射")
+                        # Prepare the account before publishing group changes such as new allowed models.
+                        group_patch.pop("status", None)
+                        action["group_result"] = ("refreshed" if stats_only(group, group_patch)
+                                                  else "updated" if group_patch else "unchanged")
+                    if self.config.sync_accounts:
+                        account_id, account_result = self._sync_account(
+                            selected_group, group["id"], account, key)
+                        action.update({"account_id": account_id, "account_result": account_result})
+                    if group_patch:
+                        self.target.request("PUT", f"/admin/groups/{group['id']}", group_patch)
+                    if repriced:
+                        self.pricing_updated += 1
+                        action["pricing_result"] = "updated"
+                    if group.get("status") != "active":
+                        self.target.request("PUT", f"/admin/groups/{group['id']}", {"status": "active"})
+                        action["group_result"] = "enabled"
+                    mapping = self.state.data["groups"].setdefault(str(group_id), {})
+                    mapping.update({"local_group_id": group["id"], "last_status": "active",
+                                    "last_reason": "healthy_models", "models": selected_group.models,
+                                    "last_rate": selected_group.local_rate,
+                                    "name": self.name(selected_group.source),
+                                    "platform": selected_group.source["platform"],
+                                    "source_rate": selected_group.source_rate,
+                                    "model_pricing_synced": bool(payload.get("model_pricing"))})
+                    sorted_groups[group["id"]] = group
+                    ready_ids.add(group_id)
                     self.state.save()
-                    action["group_result"] = "created"
-                    group_patch = {}
-                else:
-                    if group.get("platform") != selected_group.source["platform"]:
-                        raise SyncError(f"上游分组 {group_id}: 平台发生变化，请人工确认映射")
-                    # Prepare the account before publishing group changes such as new allowed models.
-                    group_patch.pop("status", None)
-                    action["group_result"] = ("refreshed" if stats_only(group, group_patch)
-                                              else "updated" if group_patch else "unchanged")
-                if self.config.sync_accounts:
-                    account_id, account_result = self._sync_account(
-                        selected_group, group["id"], account, key)
-                    action.update({"account_id": account_id, "account_result": account_result})
-                if group_patch:
-                    self.target.request("PUT", f"/admin/groups/{group['id']}", group_patch)
-                if repriced:
-                    self.pricing_updated += 1
-                    action["pricing_result"] = "updated"
-                if group.get("status") != "active":
-                    self.target.request("PUT", f"/admin/groups/{group['id']}", {"status": "active"})
-                    action["group_result"] = "enabled"
-                mapping = self.state.data["groups"].setdefault(str(group_id), {})
-                mapping.update({"local_group_id": group["id"], "last_status": "active",
-                                "last_reason": "healthy_models", "models": selected_group.models,
-                                "last_rate": selected_group.local_rate,
-                                "name": self.name(selected_group.source),
-                                "platform": selected_group.source["platform"],
-                                "source_rate": selected_group.source_rate,
-                                "model_pricing_synced": bool(payload.get("model_pricing"))})
-                sorted_groups[group["id"]] = group
-                ready_ids.add(group_id)
-                self.state.save()
                 group_result = action["group_result"]
                 account_result = action.get("account_result", "disabled")
                 LOG.info("%s：分组%s，账号%s，模型 %d%s", group_label(group_id, selected_group.source.get("name")),
@@ -2094,12 +2538,15 @@ class Synchronizer:
         if halted:
             LOG.warning("本轮同步已中止，保留分组的计费刷新留待下一轮")
         else:
+            check_cancelled()
             retiring = self._surplus_platforms(selected, excluded, source_by_id, ready_ids=ready_ids)
             self._refresh_preserved(preserved, managed_groups, managed_accounts, groups, rates, providers, report,
                                     retiring_platforms=retiring)
+            check_cancelled()
             self._deactivate_surplus_groups(selected, ready_ids, excluded, source_by_id,
                                             managed_groups, managed_accounts, report)
         if not self.config.dry_run:
+            check_cancelled()
             updates = []
             for rank, selected_group in enumerate(selected, 1):
                 mapping = self.state.data["groups"].get(str(selected_group.source["id"]), {})
@@ -2115,6 +2562,7 @@ class Synchronizer:
                 except SyncError as error:
                     report["errors"].append({"error": f"分组排序更新失败：{error}"})
         if not self.config.dry_run and self.config.sync_accounts:
+            check_cancelled()
             progress("检查账号上游地址、并发与分组绑定")
             try:
                 local_groups = self.target.list_all("/admin/groups")

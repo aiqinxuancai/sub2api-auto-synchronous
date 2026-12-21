@@ -14,8 +14,9 @@ from dataclasses import dataclass, field, replace
 
 from provider_ranking import detector_passed, ranked_items
 from sync_sub2api import (PROBE_REFRESH_REASONS, APIError, SyncError, account_is_active, changed_fields,
-                          ensure_account_binding, group_label, preferred_upstream_id, progress, retained_models,
-                          retention_note, route_binding_problem, select_usable, with_stats)
+                          defer_cancellation, ensure_account_binding, group_label,
+                          preferred_upstream_id, progress, retained_models, retention_note, route_binding_problem,
+                          select_usable, with_stats)
 
 from .rules import rule_key, rule_label
 from .scoring import score_candidates
@@ -346,51 +347,53 @@ class StableGroupSelector:
                 or old_credentials.get("model_mapping") != credentials["model_mapping"]
                 or (account or {}).get("credentials_status", {}).get("has_api_key") is False):
             account_patch["credentials"] = credentials
-        # Update in place; neither route switches nor partial failures disable resources.
-        if group is None:
-            group = engine.target.request("POST", "/admin/groups", {
-                **desired, "status": "active", "subscription_type": "standard", "is_exclusive": False})
-            self.mapping["local_group_id"] = group["id"]
-            self.state.save()
-            group_patch = {}
-        if account is None:
-            account = engine.target.request("POST", "/admin/accounts", {
-                **account_desired,
-                "platform": self.platform, "type": "apikey", "credentials": credentials,
-                "group_ids": [group["id"]], "priority": config.priority, "upstream_billing_probe_enabled": False})
-            self.mapping.pop("key_uncertain", None)
-            self.mapping.update(local_account_id=account["id"], upstream_id=group_id, key_digest=digest)
-            self.state.save()
-        elif account_patch:
-            key_changing = "credentials" in account_patch and self.mapping.get("key_digest") != digest
-            if key_changing:
-                self.mapping["key_uncertain"] = True
+        # Update in place as one cancellation unit so account, group, and state stay consistent.
+        engine.target.wait_pacing()
+        with defer_cancellation():
+            if group is None:
+                group = engine.target.request("POST", "/admin/groups", {
+                    **desired, "status": "active", "subscription_type": "standard", "is_exclusive": False})
+                self.mapping["local_group_id"] = group["id"]
                 self.state.save()
-            engine.target.request("PUT", f"/admin/accounts/{account['id']}", account_patch)
-            if "credentials" in account_patch:
+                group_patch = {}
+            if account is None:
+                account = engine.target.request("POST", "/admin/accounts", {
+                    **account_desired,
+                    "platform": self.platform, "type": "apikey", "credentials": credentials,
+                    "group_ids": [group["id"]], "priority": config.priority, "upstream_billing_probe_enabled": False})
                 self.mapping.pop("key_uncertain", None)
                 self.mapping.update(local_account_id=account["id"], upstream_id=group_id, key_digest=digest)
                 self.state.save()
-                if old_credentials.get("base_url") != config.upstream_base:
-                    engine.endpoints_updated += 1
-            engine.concurrency_fixed += "concurrency" in account_patch
-        ensure_account_binding(engine.target, account, group["id"], self.label)
-        if account.get("schedulable") is not True:
-            engine.target.request("POST", f"/admin/accounts/{account['id']}/schedulable", {"schedulable": True})
-        if group_patch:
-            engine.target.request("PUT", f"/admin/groups/{group['id']}", group_patch)
-        engine.pricing_updated += pricing_changed
-        if group.get("status") != "active":
-            engine.target.request("PUT", f"/admin/groups/{group['id']}", {"status": "active"})
-        self.mapping.pop("baseline_rate", None)
-        if group_id != current_id:
-            self.mapping.pop("model_missing_since", None)  # retention belongs to the channel it was observed on
-        self.mapping.update(local_group_id=group["id"], local_account_id=account["id"],
-                            upstream_id=group_id, name=name, source_name=selected.source["name"],
-                            source_rate=selected.source_rate, local_rate=selected.local_rate, models=selected.models,
-                            key_digest=digest, status="active", reason="healthy_models", provider_rank=selected.provider_rank,
-                            model_pricing_synced=bool(desired.get("model_pricing")), **plan.details.get(group_id, {}))
-        self.state.save()
+            elif account_patch:
+                key_changing = "credentials" in account_patch and self.mapping.get("key_digest") != digest
+                if key_changing:
+                    self.mapping["key_uncertain"] = True
+                    self.state.save()
+                engine.target.request("PUT", f"/admin/accounts/{account['id']}", account_patch)
+                if "credentials" in account_patch:
+                    self.mapping.pop("key_uncertain", None)
+                    self.mapping.update(local_account_id=account["id"], upstream_id=group_id, key_digest=digest)
+                    self.state.save()
+                    if old_credentials.get("base_url") != config.upstream_base:
+                        engine.endpoints_updated += 1
+                engine.concurrency_fixed += "concurrency" in account_patch
+            ensure_account_binding(engine.target, account, group["id"], self.label)
+            if account.get("schedulable") is not True:
+                engine.target.request("POST", f"/admin/accounts/{account['id']}/schedulable", {"schedulable": True})
+            if group_patch:
+                engine.target.request("PUT", f"/admin/groups/{group['id']}", group_patch)
+            engine.pricing_updated += pricing_changed
+            if group.get("status") != "active":
+                engine.target.request("PUT", f"/admin/groups/{group['id']}", {"status": "active"})
+            self.mapping.pop("baseline_rate", None)
+            if group_id != current_id:
+                self.mapping.pop("model_missing_since", None)  # retention belongs to the channel it was observed on
+            self.mapping.update(local_group_id=group["id"], local_account_id=account["id"],
+                                upstream_id=group_id, name=name, source_name=selected.source["name"],
+                                source_rate=selected.source_rate, local_rate=selected.local_rate, models=selected.models,
+                                key_digest=digest, status="active", reason="healthy_models", provider_rank=selected.provider_rank,
+                                model_pricing_synced=bool(desired.get("model_pricing")), **plan.details.get(group_id, {}))
+            self.state.save()
         LOG.info("%s：%s %s，大厅排名 %d%s，适用倍率 %g，模型 %d", self.label, "手动选用" if manual else "保持" if keep else "选用",
                  group_label(group_id, selected.source.get("name")), selected.provider_rank,
                  plan.notes.get(group_id, ""), selected.source_rate, len(selected.models))

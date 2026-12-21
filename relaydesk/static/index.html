@@ -418,6 +418,12 @@
   <div id="reset-review"></div>
   <div class="modal-actions end"><button class="button ghost" data-close type="button">取消</button><button class="button danger" id="confirm-reset" type="button">确认重置余额</button></div>
 </dialog>
+<dialog id="stop-jobs-dialog" class="modal confirm-modal">
+  <div class="modal-heading"><div><span class="eyebrow">保存配置</span><h2>停止全部任务并保存？</h2><p class="muted">当前有后台任务正在执行或排队，需先停止后再修改连接与同步参数。</p></div><button class="icon-button" data-close aria-label="关闭" type="button"><svg class="icon"><use href="#i-close"/></svg></button></div>
+  <div id="stop-jobs-list" class="stop-jobs-list"></div>
+  <p class="notice stop-jobs-note">将立即中断等待与读取步骤，并取消尚未开始的排队任务；已在提交中的单次写入会安全收尾后再保存配置。</p>
+  <div class="modal-actions end"><button class="button ghost" data-close type="button">等待任务完成</button><button class="button danger" id="confirm-stop-save" type="button">停止全部任务并保存</button></div>
+</dialog>
 <dialog id="stable-dialog" class="modal">
   <div class="modal-heading"><div><span class="eyebrow">优选分组</span><h2>添加优选分组</h2><p class="muted">固定 ID 的本地分组，自动指向所选平台中最合适的上游渠道。</p></div><button class="icon-button" data-close aria-label="关闭" type="button"><svg class="icon"><use href="#i-close"/></svg></button></div>
   <form id="stable-form">

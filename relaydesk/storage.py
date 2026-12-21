@@ -194,6 +194,12 @@ class Store:
         with self.connect() as connection:
             return [dict(row) for row in connection.execute(query, params).fetchall()][::-1]
 
+    def receipt_active(self, period, user_id):
+        with self.connect() as connection:
+            row = connection.execute("SELECT state FROM receipts WHERE period=? AND user_id=?",
+                                     (period, user_id)).fetchone()
+        return bool(row and row[0] in {"success", "uncertain", "running"})
+
     def claim_receipt(self, period, user_id, job_id):
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -204,6 +210,15 @@ class Store:
             connection.execute("INSERT OR REPLACE INTO receipts VALUES (?,?,?,?,?,?)",
                                (period, user_id, "running", job_id, None, time.time()))
         return True
+
+    def release_unstarted_receipt(self, period, user_id, job_id):
+        with self.connect() as connection:
+            connection.execute(
+                "DELETE FROM receipts WHERE period=? AND user_id=? AND job_id=? AND state='running'",
+                (period, user_id, job_id))
+            connection.execute(
+                "DELETE FROM reset_summaries WHERE job_id=? AND user_id=? AND state='running'",
+                (job_id, user_id))
 
     def receipt(self, period, user_id, state, job_id, error=None):
         with self.connect() as connection:

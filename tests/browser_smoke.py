@@ -530,6 +530,7 @@ def main():
                 page.locator("#settings-discard").click()
                 expect(email).to_have_value(saved_email)
                 page.click('[data-page="overview"]')
+                expected_revision = service._config_revision()
                 with page.expect_response(lambda response: response.url.endswith('/api/config') and response.request.method == 'PUT') as recovered:
                     adopt.click()
                 assert recovered.value.ok, recovered.value.text()
@@ -539,6 +540,7 @@ def main():
                         "upstream_base": sites.base + "/up-v3",
                         "upstream_email": saved_email,
                         "target_base": sites.base + "/down",
+                        "revision": expected_revision,
                     },
                 }
                 expect(identity_notice).to_be_hidden()
@@ -550,6 +552,64 @@ def main():
                 assert_forwarding_routes(sites.base + "/up-v3")
                 page.set_viewport_size({"width": 1512, "height": 1000})
                 page.emulate_media(color_scheme="light")
+
+                # Saving non-live settings while a job is running opens the stop-all-tasks confirmation modal.
+                original_handle = sites.fake.handle
+                entered_held_get = threading.Event()
+                release_held_get = threading.Event()
+
+                def hold_sync_get(method, raw_path, headers, body):
+                    if method == "GET" and raw_path.startswith("/up-v3/api/v1/groups/available"):
+                        entered_held_get.set()
+                        release_held_get.wait(20)
+                    return original_handle(method, raw_path, headers, body)
+
+                sites.fake.handle = hold_sync_get
+                try:
+                    held_job_id = service.submit("sync")
+                    assert entered_held_get.wait(5), "Held sync job did not reach GET /groups/available"
+                    queued_job_id = service.submit("refresh_users")
+                    page.click('[data-page="settings"]')
+                    prefix_field = page.locator('[name="prefix"]')
+                    previous_prefix = prefix_field.input_value()
+                    prefix_field.fill("stop-save-")
+                    save.click()
+                    stop_dialog = page.locator("#stop-jobs-dialog")
+                    expect(stop_dialog).to_be_visible()
+                    expect(stop_dialog.locator("#stop-jobs-list")).to_contain_text("同步可用分组")
+                    expect(stop_dialog.locator("#stop-jobs-list")).to_contain_text("读取上游分组与专属倍率")
+                    expect(stop_dialog.locator("#stop-jobs-list")).to_contain_text("执行中")
+                    expect(stop_dialog.locator("#stop-jobs-list")).to_contain_text("刷新成员")
+                    expect(stop_dialog.locator("#stop-jobs-list")).to_contain_text("排队中")
+                    page.set_viewport_size({"width": 390, "height": 844})
+                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Stop dialog mobile overflow"
+                    assert_text_contrast(stop_dialog.locator(".stop-job-copy strong").first, ".stop-job-row")
+                    page.emulate_media(color_scheme="dark")
+                    assert_text_contrast(stop_dialog.locator(".stop-job-copy strong").first, ".stop-job-row")
+                    page.emulate_media(color_scheme="light")
+                    page.set_viewport_size({"width": 1512, "height": 1000})
+                    stop_dialog.get_by_role("button", name="等待任务完成").click()
+                    expect(stop_dialog).to_be_hidden()
+                    expect(page.locator("#settings-dirty")).to_have_text("有未保存的更改")
+                    assert service.job(held_job_id)["status"] == "running"
+                    assert service.job(queued_job_id)["status"] == "queued"
+                    save.click()
+                    expect(stop_dialog).to_be_visible()
+                    with page.expect_response(lambda response: response.url.endswith("/api/config") and response.request.method == "PUT") as stop_saved:
+                        page.click("#confirm-stop-save")
+                    assert stop_saved.value.ok, stop_saved.value.text()
+                    assert stop_saved.value.request.post_data_json["stop_running_jobs"] is True
+                    expect(stop_dialog).to_be_hidden()
+                    expect(page.locator("#settings-dirty")).to_have_text("已保存")
+                    expect(toasts).to_contain_text("连接与同步设置已保存")
+                    assert service.job(held_job_id)["status"] == "interrupted"
+                    assert service.job(queued_job_id)["status"] == "interrupted"
+                    assert service.public_config()["prefix"] == "stop-save-"
+                    service.save_config({"prefix": previous_prefix})
+                finally:
+                    release_held_get.set()
+                    sites.fake.handle = original_handle
+                page.click('[data-page="overview"]')
 
                 service.save_config({"sync_enabled": True})
                 page.wait_for_timeout(4500)
@@ -579,7 +639,7 @@ def main():
         assert not errors, errors
         print(json.dumps({"browser": "Chrome", "result": "passed", "screenshots": str(artifacts),
                           "flows": ["setup/login/logout", "connection tests", "preview/sync", "key retention/recovery", "upstream migration/recovery",
-                                    "manual candidate switching", "model search", "batch create/download", "monthly rule", "selected balance reset", "logs", "mobile"]}, ensure_ascii=False))
+                                    "stop tasks to save", "manual candidate switching", "model search", "batch create/download", "monthly rule", "selected balance reset", "logs", "mobile"]}, ensure_ascii=False))
 
 
 if __name__ == "__main__": main()

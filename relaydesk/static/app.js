@@ -16,7 +16,8 @@ const state = { csrf: '', setup: false, ready: false, page: 'overview', overview
   watched: new Map(), knownJobs: new Map(), batchMode: 'paste', currentGroup: null,
   currentJob: null, batchKey: null, resetRule: null, polling: false, offline: false,
   jobHistory: new Map(), jobsExhausted: false, loadingJobs: false, openCandidates: new Set(),
-  openRules: new Set(), stableNameEdited: false, jobLog: { id: null, items: [] } };
+  openRules: new Set(), stableNameEdited: false, jobLog: { id: null, items: [] },
+  pendingSave: null, stoppingToSave: false, settingsBaseline: null, resetTargetBase: null, usersTargetBase: null };
 const JOB_PAGE = 100;
 const pages = { overview: '同步概览', settings: '连接配置', members: '成员与额度', logs: '运行日志' };
 const kinds = { sync: '同步可用分组', preview: '同步预览', connect: '连接测试', refresh_users: '刷新成员',
@@ -112,7 +113,9 @@ async function api(path, options = {}) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (response.status === 401 && state.ready) { state.ready = false; showAuth(false); }
-    throw new Error(data.error || '请求未完成，请稍后重试');
+    const error = new Error(data.error || '请求未完成，请稍后重试');
+    error.status = response.status; error.code = data.code || ''; error.data = data;
+    throw error;
   }
   return data;
 }
@@ -151,7 +154,8 @@ async function initialize() {
   const [overview, groups, users, quota, jobs] = await Promise.all([
     api('/overview'), api('/groups'), api('/users'), api('/quota'), api('/jobs')]);
   Object.assign(state, { overview, groups: groups.items, users: users.items, quota: quota.rule,
-    receipts: quota.receipts, summaries: quota.summaries || [], jobs: jobs.items, ready: true });
+    receipts: quota.receipts, summaries: quota.summaries || [], jobs: jobs.items, ready: true,
+    usersTargetBase: overview.config.target_base });
   for (const job of state.jobs) state.knownJobs.set(job.id, job.status);
   state.jobHistory = new Map(); state.jobsExhausted = jobs.items.length < JOB_PAGE; rememberJobs(jobs.items);
   state.selected = new Set(state.quota.user_ids);
@@ -526,6 +530,10 @@ const weightFields = [['price', '价格倍率', '适用倍率越低越好，以�
 const settingsFields = () => $$('[name]:not([data-site-mode])', $('#settings-form'));
 function renderSettings() {
   const fields = settingsFields(), config = state.overview.config;
+  state.settingsBaseline = {
+    upstream_base: config.upstream_base, upstream_email: config.upstream_email, target_base: config.target_base,
+    ...(state.overview.config_revision ? { revision: state.overview.config_revision } : {}),
+  };
   // A page newer than the running backend shows blank fields; say so instead of letting a save fail later.
   const missing = fields.filter(control => control.type !== 'password' && config[control.name] === undefined);
   $('#settings-version-notice').hidden = !missing.length && ['stable_groups', 'sync_platform_limits', 'price_sync_platforms'].every(key => config[key] !== undefined);
@@ -779,30 +787,100 @@ $('#settings-discard').onclick = () => { renderSettings(); toast('已恢复为�
 $$('[data-section]').forEach(link => link.addEventListener('click', event => {
   event.preventDefault(); $(link.getAttribute('href')).scrollIntoView({ behavior: 'smooth', block: 'start' });
 }));
-async function saveSettings(patch, message, { identityOnly = false } = {}) {
+function activeJobTitle(job) {
+  const base = kinds[job.kind] || job.kind;
+  return job.platform ? `${base} · ${platformNames[job.platform] || job.platform}` : base;
+}
+function openStopJobsDialog(activeJobs, pending) {
+  const root = $('#stop-jobs-list'); root.replaceChildren();
+  const list = activeJobs?.length ? activeJobs : [{ kind: 'sync', status: 'running' }];
+  for (const job of list) {
+    const row = el('div', 'stop-job-row'), copy = el('div', 'stop-job-copy');
+    copy.append(el('strong', '', activeJobTitle(job)),
+      el('small', '', job.step || (job.status === 'queued' ? '排队中，尚未开始' : '正在执行')));
+    row.append(copy, badge(job.status));
+    root.append(row);
+  }
+  state.pendingSave = pending;
+  const dialog = $('#stop-jobs-dialog');
+  if (!dialog.open) dialog.showModal();
+}
+async function saveSettings(patch, message, { identityOnly = false, startRevision = state.settingsRevision } = {}) {
   const previousTarget = state.overview.config.target_base;
-  const startRevision = state.settingsRevision;
-  const saved = await api('/config', { method: 'PUT', body: patch });
+  let saved;
+  try {
+    saved = await api('/config', { method: 'PUT', body: patch });
+  } catch (error) {
+    if (error.code === 'JOBS_RUNNING' && !patch.stop_running_jobs) {
+      openStopJobsDialog(error.data?.active_jobs || [], { patch, message, options: { identityOnly, startRevision } });
+      return false;
+    }
+    throw error;
+  }
   state.overview.config = saved;
+  if (previousTarget !== saved.target_base) {
+    state.users = []; state.selected = new Set(); state.usersTargetBase = saved.target_base;
+    renderUsers();
+  }
   const preserveDraft = identityOnly && state.settingsRevision !== startRevision;
   if (!preserveDraft) renderSettings();
   else renderUpstreamIdentity();
   try {
-    const [overview, groups, users, quota] = await Promise.all([api('/overview'), api('/groups'), api('/users'), api('/quota')]);
-    Object.assign(state, { overview, groups: groups.items, users: users.items, quota: quota.rule });
+    const [overview, groups, users, quota, jobs] = await Promise.all([
+      api('/overview'), api('/groups'), api('/users'), api('/quota'), api('/jobs')]);
+    Object.assign(state, { overview, groups: groups.items, users: users.items, quota: quota.rule,
+      receipts: quota.receipts, summaries: quota.summaries || [], jobs: jobs.items,
+      usersTargetBase: overview.config.target_base });
+    rememberJobs(jobs.items);
+    for (const job of state.jobs) {
+      const terminal = !['queued', 'running'].includes(job.status);
+      state.knownJobs.set(job.id, job.status);
+      if (terminal && state.watched.has(job.id)) {
+        const callback = state.watched.get(job.id); state.watched.delete(job.id);
+        const label = job.status === 'success' ? '完成' : job.status === 'partial' ? '部分完成' : job.status === 'interrupted' ? '已停止' : '失败';
+        toast(`${jobTitle(job)}${label}：${summary(job)}`, !['success', 'interrupted'].includes(job.status));
+        if (callback) callback(job);
+      }
+    }
     const targetChanged = previousTarget !== overview.config.target_base;
     if (targetChanged) state.selected = new Set(state.quota.user_ids);
     if (!state.settingsDirty && (!identityOnly || state.settingsRevision === startRevision)) renderSettings();
-    renderOverview(); renderGroups(); renderUsers(users.updated);
+    renderOverview(); renderGroups(); renderUsers(users.updated); renderJobs();
     if (targetChanged || !state.quotaDirty) renderQuota();
     toast(message);
+    return true;
   } catch (error) {
     toast(`配置已保存，但刷新工作台失败：${error.message}`, true);
+    return true;
   }
 }
+$('#stop-jobs-dialog').addEventListener('cancel', event => { if (state.stoppingToSave) event.preventDefault(); });
+$('#stop-jobs-dialog').addEventListener('close', () => { if (!state.stoppingToSave) state.pendingSave = null; });
+$('#confirm-stop-save').onclick = async () => {
+  const pending = state.pendingSave;
+  if (!pending || state.stoppingToSave) return;
+  const dialog = $('#stop-jobs-dialog'), button = $('#confirm-stop-save'), closers = $$('[data-close]', dialog);
+  state.stoppingToSave = true; button.disabled = true; button.textContent = '正在停止任务并保存…';
+  closers.forEach(node => { node.disabled = true; });
+  try {
+    await saveSettings({ ...pending.patch, stop_running_jobs: true }, pending.message, pending.options);
+    state.pendingSave = null; dialog.close();
+  } catch (error) {
+    state.pendingSave = null; dialog.close(); toast(error.message, true);
+  } finally {
+    state.stoppingToSave = false; button.disabled = false; button.textContent = '停止全部任务并保存';
+    closers.forEach(node => { node.disabled = false; });
+  }
+};
 $('#settings-form').addEventListener('submit', event => {
   event.preventDefault();
-  action(() => saveSettings(settingsDraft(), '连接与同步设置已保存'), $('button[form="settings-form"]'));
+  const draft = settingsDraft();
+  const { config, config_revision: revision } = state.overview;
+  draft.expected_config = state.settingsBaseline || {
+    upstream_base: config.upstream_base, upstream_email: config.upstream_email, target_base: config.target_base,
+    ...(revision ? { revision } : {}),
+  };
+  action(() => saveSettings(draft, '连接与同步设置已保存'), $('button[form="settings-form"]'));
 });
 function adoptUpstreamIdentity(event) {
   const button = event.target.closest('button[data-identity-base]');
@@ -811,10 +889,13 @@ function adoptUpstreamIdentity(event) {
     toast('连接配置有未保存的更改，请先保存或放弃更改后再沿用原站点身份', true);
     return;
   }
-  const { config } = state.overview;
+  const { config, config_revision: revision } = state.overview;
   action(() => saveSettings({
     upstream_identity_base: button.dataset.identityBase,
-    expected_config: { upstream_base: config.upstream_base, upstream_email: config.upstream_email, target_base: config.target_base },
+    expected_config: {
+      upstream_base: config.upstream_base, upstream_email: config.upstream_email, target_base: config.target_base,
+      ...(revision ? { revision } : {}),
+    },
   }, '已沿用原站点身份', { identityOnly: true }), button);
 }
 $('#identity-adopt').onclick = adoptUpstreamIdentity;
@@ -912,12 +993,17 @@ $('#quota-form').addEventListener('submit', event => {
   }, $('button[type="submit"]', $('#quota-form')));
 });
 $('#reset-now').onclick = () => {
+  if (!state.usersTargetBase || state.usersTargetBase !== state.overview.config.target_base) {
+    toast('本地站点已变更，请先刷新成员列表后再确认重置', true);
+    return;
+  }
   const rule = quotaDraft();
   if (!Number.isFinite(rule.amount) || rule.amount < 0) { toast('请输入有效的重置金额', true); return; }
   const users = state.users.filter(user => rule.scope === 'all_members' || (rule.scope === 'all_employees' ? user.role !== 'admin' : rule.user_ids.includes(user.id)));
   if (!users.length) { toast('请先刷新成员，并选择需要重置的账号。', true); return; }
   state.resetRule = rule;
   state.resetRequestKey = requestKey();
+  state.resetTargetBase = state.usersTargetBase;
   const root = $('#reset-review'); root.replaceChildren(el('p', 'muted small', `将${{ all_members: '所有', all_employees: '所有非管理员', selected: '已选择的' }[rule.scope]} ${users.length} 位成员的余额设为`),
     el('div', 'reset-amount', '$ ' + number(rule.amount, 6)), el('p', 'notice', '本次操作直接覆盖当前余额。确认后立即执行，每月自动重置规则另行保存。'));
   for (const user of users.slice(0, 8)) {
@@ -929,7 +1015,7 @@ $('#reset-now').onclick = () => {
   $('#confirm-dialog').showModal();
 };
 $('#confirm-reset').onclick = () => action(async () => {
-  await runJob('/jobs/reset-balances', { confirm: true, rule: state.resetRule, request_key: state.resetRequestKey }); $('#confirm-dialog').close();
+  await runJob('/jobs/reset-balances', { confirm: true, rule: state.resetRule, request_key: state.resetRequestKey, expected_target_base: state.resetTargetBase }); $('#confirm-dialog').close();
 }, $('#confirm-reset'));
 
 function parseCsv(text) {
@@ -1159,7 +1245,7 @@ function renderJobDetail(job) {
   root.append(meta);
   if (running) root.append(renderJobProgress(job));
   const detail = el('div', 'job-detail-lines'); if (!running) detail.append(el('p', '', summary(job)));
-  if (job.error) detail.append(el('p', 'notice error', job.error));
+  if (job.error) detail.append(el('p', job.status === 'interrupted' ? 'notice' : 'notice error', job.error));
   const result = job.result;
   if (result) {
     if (['low_cost', 'best_source'].includes(job.kind) && result.upstream_id) {
@@ -1369,9 +1455,11 @@ $('#download-logs').onclick = () => {
 async function refresh() {
   if (!state.ready || state.polling) return; state.polling = true;
   try {
+    const previousTarget = state.overview?.config?.target_base;
     const [overview, jobs] = await Promise.all([api('/overview'), api('/jobs')]);
+    const targetChanged = Boolean(previousTarget && previousTarget !== overview.config.target_base);
     state.overview = overview; state.jobs = jobs.items; rememberJobs(jobs.items);
-    let reloadGroups = false, reloadUsers = false, reloadQuota = false;
+    let reloadGroups = targetChanged, reloadUsers = targetChanged, reloadQuota = targetChanged;
     for (const job of state.jobs) {
       const terminal = !['queued', 'running'].includes(job.status);
       const previous = state.knownJobs.get(job.id);
@@ -1383,26 +1471,38 @@ async function refresh() {
       state.knownJobs.set(job.id, job.status);
       if (terminal && state.watched.has(job.id)) {
         const callback = state.watched.get(job.id); state.watched.delete(job.id);
-        toast(`${jobTitle(job)}${job.status === 'success' ? '完成' : job.status === 'partial' ? '部分完成' : '失败'}：${summary(job)}`, job.status !== 'success');
+        const label = job.status === 'success' ? '完成' : job.status === 'partial' ? '部分完成' : job.status === 'interrupted' ? '已停止' : '失败';
+        toast(`${jobTitle(job)}${label}：${summary(job)}`, !['success', 'interrupted'].includes(job.status));
         if (callback) callback(job);
       }
     }
     const shown = $('#job-dialog').open && state.jobHistory.get(state.currentJob);
     if (shown) { await loadJobLog(shown); renderJobDetail(shown); }
     if (reloadGroups) { state.groups = (await api('/groups')).items; renderGroups(); }
-    if (reloadUsers) { const data = await api('/users'); state.users = data.items; renderUsers(data.updated); }
+    if (reloadUsers) {
+      const data = await api('/users'); state.users = data.items; state.usersTargetBase = overview.config.target_base;
+      if (targetChanged) state.selected = new Set();
+      renderUsers(data.updated);
+    }
     if (reloadQuota || state.page === 'logs') {
       const data = await api('/quota'); state.quota = data.rule; state.receipts = data.receipts; state.summaries = data.summaries || [];
-      if (!state.quotaDirty) renderQuota();
+      if (targetChanged) state.selected = new Set(state.quota.user_ids);
+      if (targetChanged || !state.quotaDirty) renderQuota();
     }
+    if (!state.settingsDirty && overview.config_revision && state.settingsBaseline?.revision !== overview.config_revision) renderSettings();
     renderOverview(); renderJobs();
     if (state.page === 'logs') await loadLogs();
     if (state.offline) { state.offline = false; toast('已恢复与工作台的连接'); }
   } catch (error) { if (!state.offline) { state.offline = true; toast(error.message, true); } }
   finally { state.polling = false; }
 }
-$$('[data-close]').forEach(button => button.onclick = () => button.closest('dialog').close());
+$$('[data-close]').forEach(button => button.onclick = () => {
+  const dialog = button.closest('dialog');
+  if (dialog.id === 'stop-jobs-dialog' && state.stoppingToSave) return;
+  dialog.close();
+});
 $$('dialog').forEach(dialog => dialog.addEventListener('click', event => {
+  if (dialog.id === 'stop-jobs-dialog' && state.stoppingToSave) return;
   const rect = dialog.getBoundingClientRect();
   if (event.target === dialog && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) dialog.close();
 }));

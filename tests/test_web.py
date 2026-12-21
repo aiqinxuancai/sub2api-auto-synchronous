@@ -1673,6 +1673,480 @@ class WebTests(unittest.TestCase):
         self.assertEqual(overview.status_code, 200)
         self.assertEqual(overview.json()["upstream_identity"]["candidates"], [])
 
+    def test_index_cache_busts_static_assets_and_static_files_revalidate(self):
+        page = self.client.get("/")
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.headers.get("cache-control"), "no-cache")
+        self.assertRegex(page.text, r'/static/styles\.css\?v=[0-9a-f]{10}')
+        self.assertRegex(page.text, r'/static/app\.js\?v=[0-9a-f]{10}')
+        for path in ("/static/app.js", "/static/styles.css"):
+            asset = self.client.get(path)
+            self.assertEqual(asset.status_code, 200)
+            self.assertEqual(asset.headers.get("cache-control"), "no-cache")
+
+    def test_save_config_returns_jobs_running_and_stops_sleeping_and_queued_jobs(self):
+        # Force load_snapshot into its real 5s retry sleep without patching time.sleep.
+        original_handle = self.sites.fake.handle
+        entered_retry = threading.Event()
+
+        def stale_providers(method, raw_path, headers, body):
+            status, data = original_handle(method, raw_path, headers, body)
+            if method == "GET" and "/api/v2/public/providers" in raw_path and isinstance(data, dict):
+                data = {**data, "stale": True}
+                entered_retry.set()
+            return status, data
+
+        self.sites.fake.handle = stale_providers
+        try:
+            first_id = self.post("/jobs/sync").json()["job_id"]
+            self.assertTrue(entered_retry.wait(5), "sync job never fetched providers")
+            # Wait for load_snapshot to genuinely enter sleep_interruptible(5).
+            deadline = time.time() + 3
+            saw_retry_progress = False
+            while time.time() < deadline:
+                job = self.service.job(first_id)
+                if job and (job.get("progress") or {}).get("step", "").startswith("供应商大厅快照过期"):
+                    saw_retry_progress = True
+                    break
+                time.sleep(0.02)
+            self.assertTrue(saw_retry_progress, "sync job never entered retry sleep progress step")
+            second_id = self.post("/jobs/refresh-users").json()["job_id"]
+
+            # Live settings still save without touching running jobs.
+            live = self.client.put("/api/config", json={"interval_minutes": 45}, headers=self.headers)
+            self.assertEqual(live.status_code, 200)
+            self.assertEqual(live.json()["interval_minutes"], 45)
+            self.assertEqual(self.service.job(first_id)["status"], "running")
+
+            # Invalid config returns 400 and does NOT prompt JOBS_RUNNING or stop jobs.
+            invalid = self.client.put("/api/config", json={"timeout": 999}, headers=self.headers)
+            self.assertEqual(invalid.status_code, 400)
+            self.assertNotIn("code", invalid.json())
+
+            # Non-live change without stop_running_jobs returns 409 JOBS_RUNNING with both active jobs.
+            busy = self.client.put("/api/config", json={"prefix": "stopped-"}, headers=self.headers)
+            self.assertEqual(busy.status_code, 409)
+            body = busy.json()
+            self.assertEqual(body["code"], "JOBS_RUNNING")
+            self.assertEqual([item["id"] for item in body["active_jobs"]], [first_id, second_id])
+            self.assertEqual([item["status"] for item in body["active_jobs"]], ["running", "queued"])
+
+            # Confirming stop_running_jobs interrupts the 5s sleep and queued job immediately and saves.
+            started = time.monotonic()
+            saved = self.client.put("/api/config", json={"prefix": "stopped-", "stop_running_jobs": True},
+                                    headers=self.headers)
+            elapsed = time.monotonic() - started
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertLess(elapsed, 3.0)
+            self.assertEqual(saved.json()["prefix"], "stopped-")
+            self.assertEqual(self.service.job(first_id)["status"], "interrupted")
+            self.assertEqual(self.service.job(second_id)["status"], "interrupted")
+        finally:
+            self.sites.fake.handle = original_handle
+        # Worker is healthy and accepts new jobs immediately after stop-and-save.
+        followup = self.job("/jobs/refresh-users")
+        self.assertEqual(followup["status"], "success")
+
+    def test_stop_running_jobs_aborts_slow_get_socket_and_avoids_settings_lock_deadlock(self):
+        # Part A: abort a hung read-only GET socket well before the 30s timeout.
+        original_handle = self.sites.fake.handle
+        entered_get = threading.Event()
+        release_get = threading.Event()
+
+        def slow_get(method, raw_path, headers, body):
+            if method == "GET" and raw_path.startswith("/up/api/v1/groups/available"):
+                entered_get.set()
+                release_get.wait(20)
+            return original_handle(method, raw_path, headers, body)
+
+        self.sites.fake.handle = slow_get
+        try:
+            job_id = self.post("/jobs/sync").json()["job_id"]
+            self.assertTrue(entered_get.wait(5), "sync never reached GET /groups/available")
+            started = time.monotonic()
+            saved = self.client.put("/api/config", json={"prefix": "aborted-get-", "stop_running_jobs": True},
+                                    headers=self.headers)
+            elapsed = time.monotonic() - started
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertLess(elapsed, 3.0)
+            self.assertEqual(saved.json()["prefix"], "aborted-get-")
+            self.assertEqual(self.service.job(job_id)["status"], "interrupted")
+        finally:
+            release_get.set()
+            self.sites.fake.handle = original_handle
+
+        # Part B: draining MUST NOT hold settings_lock while waiting for a worker that acquires settings_lock.
+        self.rules(new_rule("best_source", "openai", enabled=True))
+        entered_reconcile = threading.Event()
+        release_reconcile = threading.Event()
+        original_put = self.service.store.put
+
+        def pause_before_settings_lock(key, value):
+            result = original_put(key, value)
+            if key == "best_source:openai" and isinstance(value, dict) and value.get("decision"):
+                entered_reconcile.set()
+                release_reconcile.wait(10)
+            return result
+
+        save_result = {}
+
+        def run_stop_save():
+            try:
+                save_result["config"] = self.service.save_config({"prefix": "no-deadlock-", "stop_running_jobs": True})
+            except Exception as exc:
+                save_result["error"] = exc
+
+        with patch.object(self.service.store, "put", side_effect=pause_before_settings_lock):
+            job_id = self.post("/jobs/best-source").json()["job_id"]
+            self.assertTrue(entered_reconcile.wait(5), "worker never reached _reconcile_stable settings_lock boundary")
+            saver = threading.Thread(target=run_stop_save)
+            saver.start()
+            deadline = time.time() + 3
+            while time.time() < deadline and not self.service.draining:
+                time.sleep(0.01)
+            self.assertTrue(self.service.draining)
+            release_reconcile.set()
+            saver.join(timeout=5)
+            self.assertFalse(saver.is_alive(), "save_config deadlocked waiting on worker holding/acquiring settings_lock")
+        self.assertNotIn("error", save_result)
+        self.assertEqual(save_result["config"]["prefix"], "no-deadlock-")
+        self.assertEqual(await_job(self.service, job_id)["status"], "success")
+
+    def test_stop_running_jobs_during_quota_reset_finishes_claimed_member_cleanly(self):
+        original_handle = self.sites.fake.handle
+        entered_first = threading.Event()
+        release_first = threading.Event()
+
+        def hold_first_balance(method, raw_path, headers, body):
+            if method == "POST" and raw_path == "/down/api/v1/admin/users/2/balance":
+                entered_first.set()
+                release_first.wait(10)
+            return original_handle(method, raw_path, headers, body)
+
+        save_result = {}
+
+        def run_stop_save():
+            try:
+                save_result["config"] = self.service.save_config({"prefix": "after-reset-", "stop_running_jobs": True})
+            except Exception as exc:
+                save_result["error"] = exc
+
+        rule = self.service.save_quota_rule({"enabled": True, "timezone": "Asia/Shanghai", "amount": 88,
+                                             "scope": "all_employees", "user_ids": []})
+        self.sites.fake.handle = hold_first_balance
+        saver = None
+        try:
+            job_id = self.service.submit("quota_reset", {"rule": rule, "period": "2026-09"})
+            self.assertTrue(entered_first.wait(5), "quota_reset never reached first member balance POST")
+            saver = threading.Thread(target=run_stop_save)
+            saver.start()
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                token = self.service.job_cancels.get(job_id)
+                if self.service.draining and token is not None and token.is_cancelled():
+                    break
+                time.sleep(0.01)
+            self.assertTrue(self.service.draining)
+            self.assertTrue(self.service.job_cancels[job_id].is_cancelled())
+            release_first.set()
+            saver.join(timeout=5)
+            self.assertFalse(saver.is_alive())
+        finally:
+            release_first.set()
+            if saver is not None:
+                saver.join(timeout=5)
+            self.sites.fake.handle = original_handle
+
+        self.assertNotIn("error", save_result)
+        self.assertEqual(save_result["config"]["prefix"], "after-reset-")
+        job = self.service.job(job_id)
+        self.assertEqual(job["status"], "interrupted")
+        # Member 2 was already claimed & mid-POST: must finish cleanly as success (never running/uncertain).
+        self.assertEqual(self.sites.fake.users[1]["balance"], 88)
+        # Member 3 was NOT claimed yet: must remain untouched.
+        self.assertEqual(self.sites.fake.users[2]["balance"], 23)
+        receipts = {(row["period"], row["user_id"]): row["state"] for row in self.service.store.receipts()}
+        self.assertEqual(receipts.get(("2026-09", 2)), "success")
+        self.assertNotIn(("2026-09", 3), receipts)
+        totals, items = self.service.store.reset_summary(job_id)
+        self.assertEqual(totals["succeeded"], 1)
+        self.assertEqual([(item["user_id"], item["state"]) for item in items], [(2, "success")])
+        # Monthly retry must be scheduled and accepted by tick for remaining employees.
+        retry = self.service.store.get("quota_retry")
+        self.assertIsNotNone(retry)
+        self.assertEqual(retry["period"], "2026-09")
+
+    def test_stop_running_jobs_validation_and_draining_blocks_submit_and_tick(self):
+        bad = self.client.put("/api/config", json={"stop_running_jobs": "yes"}, headers=self.headers)
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("停止任务参数无效", bad.json()["error"])
+
+        rule = self.service.save_quota_rule({"enabled": True, "scope": "all_employees", "amount": 50})
+        due_retry = {
+            "period": "2026-09", "rule": rule, "rule_version": self.service._quota_rule_version(),
+            "target_base": self.service.config().target_base, "retry_at": 0,
+        }
+        self.service.store.put("quota_retry", due_retry)
+        self.service.save_config({"sync_enabled": True})
+        self.service.store.put("sync_schedule", {"next_run": 0})
+        with self.service.pending_lock:
+            self.service.draining = True
+        try:
+            with self.assertRaisesRegex(SyncError, "正在停止任务并保存配置"):
+                self.service.submit("sync")
+            with patch.object(self.service, "submit", side_effect=AssertionError("tick must not call submit while draining")):
+                self.service.tick(datetime(2026, 9, 2, tzinfo=timezone.utc))
+            # F13: due quota_retry must remain intact while draining.
+            self.assertEqual(self.service.store.get("quota_retry"), due_retry)
+        finally:
+            with self.service.pending_lock:
+                self.service.draining = False
+
+    def test_audit_regressions_atomic_reset_stale_save_usage_cancel_route_and_retry(self):
+        # F1: confirmed balance reset rejects a stale expected_target_base atomically.
+        self.service.save_quota_rule({"enabled": True, "scope": "selected", "user_ids": [2], "amount": 50})
+        rejected_reset = self.post("/jobs/reset-balances", {
+            "confirm": True, "rule": {"amount": 0},
+            "expected_target_base": self.sites.base + "/other-down",
+        })
+        self.assertEqual(rejected_reset.status_code, 400)
+        self.assertIn("本地站点已变更", rejected_reset.json()["error"])
+        self.assertEqual(self.sites.fake.users[1]["balance"], 7.5)
+
+        # F2 & F6: stale expected_config revision fails BEFORE cancelling a newer running job.
+        old_revision = self.client.get("/api/overview").json()["config_revision"]
+        self.service.save_config({"prefix": "newer-"})
+        original_handle = self.sites.fake.handle
+        entered_sync = threading.Event()
+        release_sync = threading.Event()
+
+        def hold_sync(method, raw_path, headers, body):
+            if method == "GET" and raw_path.startswith("/up/api/v1/groups/available"):
+                entered_sync.set()
+                release_sync.wait(10)
+            return original_handle(method, raw_path, headers, body)
+
+        self.sites.fake.handle = hold_sync
+        try:
+            newer_job_id = self.post("/jobs/sync").json()["job_id"]
+            self.assertTrue(entered_sync.wait(5))
+            stale_save = self.client.put("/api/config", json={
+                "prefix": "stale-",
+                "stop_running_jobs": True,
+                "expected_config": {"revision": old_revision},
+            }, headers=self.headers)
+            self.assertEqual(stale_save.status_code, 400)
+            self.assertIn("刷新后重试", stale_save.json()["error"])
+            # Newer running job must NOT have been cancelled by the rejected stale save.
+            self.assertFalse(self.service.job_cancels[newer_job_id].is_cancelled())
+            release_sync.set()
+            self.assertEqual(await_job(self.service, newer_job_id)["status"], "success")
+        finally:
+            release_sync.set()
+            self.sites.fake.handle = original_handle
+        self.assertEqual(self.service.public_config()["prefix"], "newer-")
+
+        # F3: stopping while member_usage GET is pending aborts before claiming receipt or sending balance POST.
+        entered_usage = threading.Event()
+        release_usage = threading.Event()
+
+        def hold_usage(method, raw_path, headers, body):
+            if method == "GET" and "/admin/dashboard/models" in raw_path:
+                entered_usage.set()
+                release_usage.wait(10)
+            return original_handle(method, raw_path, headers, body)
+
+        self.sites.fake.handle = hold_usage
+        self.sites.fake.user_mutations.clear()
+        try:
+            rule = self.service.save_quota_rule({"enabled": True, "scope": "all_employees", "amount": 99})
+            usage_job_id = self.service.submit("quota_reset", {"rule": rule, "period": "2026-10"})
+            self.assertTrue(entered_usage.wait(5))
+            saved = self.client.put("/api/config", json={"prefix": "stop-usage-", "stop_running_jobs": True},
+                                    headers=self.headers)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(self.service.job(usage_job_id)["status"], "interrupted")
+            self.assertFalse(self.sites.fake.user_mutations, "balance POST must NOT start after stop during usage GET")
+            self.assertFalse(self.service.store.receipts(), "no dangling running receipt may remain")
+        finally:
+            release_usage.set()
+            self.sites.fake.handle = original_handle
+
+        # F5: interrupted monthly reset must NOT overwrite a newer quota_rule with a stale quota_retry.
+        old_rule = self.service.save_quota_rule({"enabled": True, "scope": "all_employees", "amount": 100})
+        entered_post = threading.Event()
+        release_post = threading.Event()
+
+        def hold_post(method, raw_path, headers, body):
+            if method == "POST" and raw_path == "/down/api/v1/admin/users/2/balance":
+                entered_post.set()
+                release_post.wait(10)
+            return original_handle(method, raw_path, headers, body)
+
+        self.sites.fake.handle = hold_post
+        saver = None
+        try:
+            job_id = self.service.submit("quota_reset", {"rule": old_rule, "period": "2026-11"})
+            self.assertTrue(entered_post.wait(5))
+            # Save a newer rule while the old job is running.
+            self.service.save_quota_rule({"enabled": True, "scope": "selected", "user_ids": [2], "amount": 25})
+            saver = threading.Thread(
+                target=lambda: self.service.save_config({"prefix": "after-rule-change-", "stop_running_jobs": True}))
+            saver.start()
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                token = self.service.job_cancels.get(job_id)
+                if self.service.draining and token is not None and token.is_cancelled():
+                    break
+                time.sleep(0.01)
+            release_post.set()
+            saver.join(timeout=5)
+            self.assertFalse(saver.is_alive())
+            self.assertEqual(self.service.job(job_id)["status"], "interrupted")
+            self.assertIsNone(self.service.store.get("quota_retry"), "superseded rule must not resurrect quota_retry")
+        finally:
+            release_post.set()
+            if saver is not None:
+                saver.join(timeout=5)
+            self.sites.fake.handle = original_handle
+
+        # F4: stopping during preferred route account PUT still completes the coupled group PUT atomically.
+        self.sites.fake.healthy_group_ids = {7, 8}
+        self.service.save_config({"max_new_keys": 10})
+        self.rules(new_rule("best_source", "openai", enabled=True))
+        first = self.job("/jobs/best-source")
+        self.assertEqual(first["status"], "success", first)
+        account_id = first["result"]["local_account_id"]
+        group_id = first["result"]["local_group_id"]
+        entered_acct_put = threading.Event()
+        release_acct_put = threading.Event()
+
+        def hold_acct_put(method, raw_path, headers, body):
+            if method == "PUT" and raw_path == f"/down/api/v1/admin/accounts/{account_id}":
+                entered_acct_put.set()
+                release_acct_put.wait(10)
+            return original_handle(method, raw_path, headers, body)
+
+        self.sites.fake.handle = hold_acct_put
+        saver = None
+        try:
+            switch_id = self.post("/jobs/best-source", {"upstream_id": 8}).json()["job_id"]
+            self.assertTrue(entered_acct_put.wait(5))
+            saver = threading.Thread(
+                target=lambda: self.service.save_config({"prefix": "route-atomic-", "stop_running_jobs": True}))
+            saver.start()
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                token = self.service.job_cancels.get(switch_id)
+                if self.service.draining and token is not None and token.is_cancelled():
+                    break
+                time.sleep(0.01)
+            release_acct_put.set()
+            saver.join(timeout=5)
+            self.assertFalse(saver.is_alive())
+            acct = next(item for item in self.sites.fake.accounts if item["id"] == account_id)
+            grp = next(item for item in self.sites.fake.local_groups if item["id"] == group_id)
+            # Account and group must agree on the switched upstream group #8.
+            self.assertIn("#8", grp["description"])
+            self.assertEqual(sorted(acct["credentials"]["model_mapping"]), sorted(grp["model_allowlist"]["models"]))
+        finally:
+            release_acct_put.set()
+            if saver is not None:
+                saver.join(timeout=5)
+            self.sites.fake.handle = original_handle
+
+        # F7 & R6: transient config/storage errors during early-cancelled queued job cleanup must NOT strand busy.
+        self.service.busy.add("fake-early")
+        self.service.pending_kinds.add("refresh_users")
+        self.service.cancelled_jobs.add("fake-early")
+        with patch.object(self.service, "redact", side_effect=OSError("config read locked")):
+            self.service._run_job("fake-early", "refresh_users", {})
+        self.assertNotIn("fake-early", self.service.busy)
+        self.assertNotIn("refresh_users", self.service.pending_kinds)
+
+        # R2: IncompleteRead on a balance mutation marks receipt & summary uncertain instead of leaving 'running'.
+        import http.client
+        rule_r2 = self.service.save_quota_rule({"enabled": True, "scope": "selected", "user_ids": [2], "amount": 0})
+        with patch("urllib.request.OpenerDirector.open") as mocked_open:
+            class _FakeResp:
+                headers = {}
+                def __init__(self, body, fail_read=False):
+                    self._body, self._fail = body, fail_read
+                def read(self, _limit=-1):
+                    if self._fail:
+                        raise http.client.IncompleteRead(b'{"code":0')
+                    return self._body
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+
+            users_payload = json.dumps({"code": 0, "data": {"items": [
+                {"id": 2, "email": "alice@example.com", "role": "user", "balance": 10.0}], "total": 1}}).encode()
+            models_payload = json.dumps({"code": 0, "data": {"models": []}}).encode()
+            mocked_open.side_effect = [
+                _FakeResp(users_payload),
+                _FakeResp(models_payload),
+                _FakeResp(b"", fail_read=True),
+                _FakeResp(users_payload),
+            ]
+            job_r2 = await_job(self.service, self.service.submit("quota_reset", {"rule": rule_r2, "period": "2026-12"}))
+        self.assertEqual(job_r2["status"], "partial")
+        receipts_r2 = {(row["period"], row["user_id"]): row["state"] for row in self.service.store.receipts()}
+        self.assertEqual(receipts_r2.get(("2026-12", 2)), "uncertain")
+
+        # R7: Service.close() preserves queued quota_reset jobs as 'queued' so restart recovery resumes them.
+        close_dir = Path(tempfile.mkdtemp(prefix="flow-close-r7-"))
+        self.addCleanup(shutil.rmtree, close_dir, True)
+        svc = Service(close_dir, start_scheduler=False)
+        self.sites.configure(svc)
+        gate_enter = threading.Event()
+        gate_release = threading.Event()
+        orig = self.sites.fake.handle
+
+        def hold_r7(method, raw_path, headers, body):
+            if method == "GET" and raw_path.startswith("/up/api/v1/groups/available"):
+                gate_enter.set()
+                gate_release.wait(10)
+            return orig(method, raw_path, headers, body)
+
+        self.sites.fake.handle = hold_r7
+        try:
+            svc.submit("sync")
+            self.assertTrue(gate_enter.wait(5))
+            q_rule = svc.save_quota_rule({"enabled": True, "scope": "all_employees", "amount": 50})
+            queued_reset_id = svc.submit("quota_reset", {"rule": q_rule, "period": "2027-01"})
+            svc.close()
+        finally:
+            gate_release.set()
+            self.sites.fake.handle = orig
+        self.assertEqual(svc.store.job(queued_reset_id)["status"], "queued")
+        restarted = Service(close_dir, start_scheduler=False)
+        try:
+            self.assertEqual(await_job(restarted, queued_reset_id)["status"], "success")
+        finally:
+            restarted.close()
+
+        # R8: stopping during target pacing before route deactivation must NOT dispatch writes after cancellation.
+        self.service.save_config({"request_interval": 10.0, "timeout": 2})
+        from sync_sub2api import CancellationToken, JobCancelled, set_cancel_token
+        cfg = self.service.config()
+        eng = Synchronizer(cfg, State(cfg))
+        eng.target.last_request_at = time.monotonic()
+        tok = CancellationToken()
+        set_cancel_token(tok)
+        dispatched = []
+        try:
+            with patch.object(eng.target, "request", side_effect=lambda *a, **kw: dispatched.append(a)):
+                threading.Timer(0.1, tok.cancel).start()
+                started_r8 = time.monotonic()
+                with self.assertRaises(JobCancelled):
+                    eng._deactivate_route(7, {"id": 11, "status": "active", "name": "G"}, None,
+                                          reason="outside_sync_top_n", report={"actions": [], "errors": []})
+                self.assertLess(time.monotonic() - started_r8, 2.0)
+                self.assertFalse(dispatched)
+        finally:
+            set_cancel_token(None)
+            self.service.save_config({"request_interval": 0.0, "timeout": 30})
+
 
 if __name__ == "__main__":
     unittest.main()

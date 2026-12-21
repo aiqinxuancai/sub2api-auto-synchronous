@@ -18,9 +18,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sync_sub2api import (DEFAULT_ACCOUNT_CONCURRENCY, DEFAULT_PRICE_SYNC_PLATFORMS, DEFAULT_PROVIDERS_MIN_GROUPS,
-                          LOG, PROGRESS, APIError, Client, Config, State, SyncError, Synchronizer, account_concurrency,
-                          canonical_endpoint, normalize_base, platform_limits, select_usable, state_lock,
-                          write_private_json)
+                          LOG, PROGRESS, APIError, CancellationToken, Client, Config, JobCancelled, State, SyncError,
+                          Synchronizer, account_concurrency, canonical_endpoint, check_cancelled, normalize_base,
+                          platform_limits, select_usable, set_cancel_token, state_lock, write_private_json)
 from provider_ranking import PLATFORMS
 
 from .storage import Store
@@ -80,6 +80,12 @@ def quota_rule_normalized(rule):
     return rule
 
 
+def _quota_rule_signature(rule):
+    normalized = quota_rule_normalized(rule)
+    return (normalized.get("timezone"), normalized.get("amount"), normalized.get("scope"),
+            tuple(sorted(set(normalized.get("user_ids") or []))))
+
+
 def quota_targets(rule, users):
     scope = quota_rule_normalized(rule)["scope"]
     # 旧版任务载荷（升级前已排队/待重试）在 selected 范围下也会排除管理员，保持原语义。
@@ -120,6 +126,14 @@ def email_address(value):
     return value
 
 
+class JobsBusyError(SyncError):
+    """Raised when saving non-live settings while background jobs are still running or queued."""
+
+    def __init__(self, message: str, active_jobs: list[dict]):
+        super().__init__(message)
+        self.active_jobs = active_jobs
+
+
 class MemoryState:
     def __init__(self):
         self.data = {"sessions": {}, "groups": {}}
@@ -151,10 +165,17 @@ class Service:
         self.directory = directory.resolve()
         self.store = Store(self.directory)
         self.context = threading.local()
+        self.save_drain_lock = threading.Lock()
         self.settings_lock = threading.RLock()
         self.pending_lock = threading.Lock()
+        self.idle_condition = threading.Condition(self.pending_lock)
+        self.draining = False
+        self.closing = False
         self.pending_kinds = set()
         self.busy = set()
+        self.job_cancels: dict[str, CancellationToken] = {}
+        self.cancelled_jobs: set[str] = set()
+        self.active_meta: dict[str, dict] = {}
         self.live = {}  # job id -> what the running job is doing now (step, item counts, pending request)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flow-worker")
         self.stop = threading.Event()
@@ -218,10 +239,16 @@ class Service:
         stored_rule = self.store.get("quota_rule")
         if quota_rule_normalized(stored_rule) != stored_rule:
             self.store.put("quota_rule", quota_rule_normalized(stored_rule))
+        if self.store.get("config_revision") is None:
+            self.store.put("config_revision", secrets.token_hex(8))
+        if self.store.get("quota_rule_version") is None:
+            self.store.put("quota_rule_version", secrets.token_hex(8))
         for job_id in recoverable:
             payload = self.store.job_payload(job_id)
             self.busy.add(job_id)
             self.pending_kinds.add("quota_reset")
+            self.job_cancels[job_id] = CancellationToken()
+            self.active_meta[job_id] = {"id": job_id, "kind": "quota_reset", "created": time.time()}
             self.store.set_job(job_id, "queued")
             self.pool.submit(self._run_job, job_id, "quota_reset", payload)
         if start_scheduler:
@@ -230,9 +257,36 @@ class Service:
 
     def close(self):
         self.stop.set()
+        with self.pending_lock:
+            self.closing = True
+            self.draining = True
+            tokens = []
+            for job_id in list(self.busy):
+                self.cancelled_jobs.add(job_id)
+                token = self.job_cancels.get(job_id)
+                if token is not None:
+                    tokens.append(token)
+        for token in tokens:
+            token.cancel("服务正在关闭，任务已停止")
         if self.scheduler_thread:
             self.scheduler_thread.join(timeout=3)
         self.pool.shutdown(wait=True, cancel_futures=True)
+        with self.pending_lock:
+            leftover = [(job_id, (self.active_meta.get(job_id) or {}).get("kind")) for job_id in self.busy]
+            self.busy.clear()
+            self.pending_kinds.clear()
+            self.job_cancels.clear()
+            self.cancelled_jobs.clear()
+            self.active_meta.clear()
+            for job_id, kind in leftover:
+                # Leave queued quota_reset rows in 'queued' so restart recovery resumes scheduled monthly resets.
+                if kind == "quota_reset":
+                    continue
+                try:
+                    self.store.set_job(job_id, "interrupted", error="服务正在关闭，任务已停止")
+                except Exception as exc:
+                    logging.getLogger("flow").error("Job %s shutdown persistence failed: %s", job_id, type(exc).__name__)
+            self.idle_condition.notify_all()
         logging.getLogger("sub2api-sync").removeHandler(self.handler)
         PROGRESS.removeHandler(self.handler)
 
@@ -313,130 +367,254 @@ class Service:
         values["upstream_identity_base"] = normalized.upstream_identity_base
         return values
 
+    def _active_jobs_locked(self):
+        jobs = []
+        for job_id in self.busy:
+            meta = self.active_meta.get(job_id, {})
+            live = self.live.get(job_id)
+            running = live is not None
+            entry = {
+                "id": job_id,
+                "kind": meta.get("kind", "sync"),
+                "status": "running" if running else "queued",
+                "created": meta.get("created", 0.0),
+            }
+            if meta.get("platform"):
+                entry["platform"] = meta["platform"]
+            if running and live.get("step"):
+                entry["step"] = live["step"]
+            jobs.append(entry)
+        jobs.sort(key=lambda item: (0 if item["status"] == "running" else 1, item["created"]))
+        return [{key: value for key, value in item.items() if key != "created"} for item in jobs]
+
+    def _config_revision(self):
+        revision = self.store.get("config_revision")
+        if not isinstance(revision, str) or not revision:
+            revision = secrets.token_hex(8)
+            self.store.put("config_revision", revision)
+        return revision
+
+    def _quota_rule_version(self):
+        version = self.store.get("quota_rule_version")
+        if not isinstance(version, str) or not version:
+            version = secrets.token_hex(8)
+            self.store.put("quota_rule_version", version)
+        return version
+
+    def _prepare_config_save(self, patch, site_mode, expected, explicit_identity, raw_explicit_identity):
+        previous = self.store.get("config")
+        old_base = _normalized_saved_base(previous["upstream_base"], "UPSTREAM_BASE_URL")
+        old_target = _normalized_saved_base(previous.get("target_base"), "TARGET_BASE_URL")
+        if expected is not None:
+            current_expected = {
+                "upstream_base": old_base,
+                "upstream_email": previous.get("upstream_email", ""),
+                "target_base": old_target,
+                "revision": self._config_revision(),
+            }
+            for key, value in expected.items():
+                actual = current_expected[key]
+                compare = _normalized_saved_base(value, key.upper()) if key.endswith("_base") else value
+                if compare != actual:
+                    raise SyncError("配置已被其他页面修改，请刷新后重试")
+        values = self.merge_config(patch)
+        old_alias = _normalized_saved_base(previous.get("upstream_identity_base", ""), "UPSTREAM_IDENTITY_BASE_URL")
+        old_identity = old_alias or old_base
+        new_base = values["upstream_base"]
+        email_changed = previous.get("upstream_email") != values["upstream_email"]
+        target_changed = old_target != values["target_base"]
+        base_changed = old_base != new_base
+        explicit_target_identity = (_normalized_saved_base(raw_explicit_identity, "UPSTREAM_IDENTITY_BASE_URL")
+                                    if raw_explicit_identity else "")
+        identity_explicitly_changed = explicit_identity and (
+            values["upstream_identity_base"] != old_alias
+            or (bool(explicit_target_identity) and explicit_target_identity == new_base and old_identity != new_base))
+        if site_mode == "new_site":
+            if identity_explicitly_changed and values["upstream_identity_base"]:
+                raise SyncError("切换到全新上游站点时不能同时指定原站点地址")
+            values["upstream_identity_base"] = ""
+        elif site_mode == "same_site":
+            if email_changed or target_changed:
+                raise SyncError("更改上游邮箱或本地站点时无法沿用原上游站点身份")
+            if identity_explicitly_changed and explicit_target_identity not in {"", old_identity}:
+                raise SyncError("同时修改了原站点地址，请清空原站点地址或取消自动沿用后再保存")
+            values["upstream_identity_base"] = "" if old_identity == new_base else old_identity
+        elif not identity_explicitly_changed:
+            if email_changed or target_changed:
+                values["upstream_identity_base"] = ""
+            elif base_changed:
+                values["upstream_identity_base"] = (
+                    old_identity if old_identity != new_base and self._has_upstream_history(previous) else "")
+        config = self.config(values)
+        values["upstream_identity_base"] = config.upstream_identity_base
+
+        old_effective = (old_identity, previous.get("upstream_email"), old_target)
+        new_effective = (values["upstream_identity_base"] or new_base, values["upstream_email"], values["target_base"])
+        identity_changed = old_effective != new_effective
+        same_site_domain_changed = base_changed and not identity_changed
+        recovered_identity = (identity_changed and not target_changed and not email_changed
+                              and bool(values["upstream_identity_base"]))
+        old_rules, new_rules = self._rules(previous), self._rules(values)
+        session_sides = [side for side in ("upstream", "target") if any(
+            previous.get(f"{side}_{token}") != values[f"{side}_{token}"]
+            for token in ("access_token", "refresh_token"))]
+        requires_idle = any(self._busy_view(values, key) != self._busy_view(previous, key)
+                            for key in values if key not in LIVE_SETTINGS)
+        return {
+            "previous": previous, "values": values, "config": config,
+            "old_base": old_base, "old_identity": old_identity, "new_base": new_base,
+            "target_changed": target_changed, "identity_changed": identity_changed,
+            "same_site_domain_changed": same_site_domain_changed,
+            "recovered_identity": recovered_identity,
+            "old_rules": old_rules, "new_rules": new_rules,
+            "session_sides": session_sides, "requires_idle": requires_idle,
+        }
+
+    def _commit_config_save(self, prepared):
+        previous = prepared["previous"]
+        values = prepared["values"]
+        config = prepared["config"]
+        old_base = prepared["old_base"]
+        old_identity = prepared["old_identity"]
+        new_base = prepared["new_base"]
+        target_changed = prepared["target_changed"]
+        identity_changed = prepared["identity_changed"]
+        same_site_domain_changed = prepared["same_site_domain_changed"]
+        recovered_identity = prepared["recovered_identity"]
+        old_rules = prepared["old_rules"]
+        new_rules = prepared["new_rules"]
+        session_sides = prepared["session_sides"]
+        invalidate_sessions = session_sides and config.state_file.exists()
+        with state_lock(config.state_file) if invalidate_sessions else nullcontext():
+            self.store.put("config", values)
+            if invalidate_sessions:
+                try:
+                    state = State(config)
+                    sessions = state.data["sessions"]
+                    if any(side in sessions for side in session_sides):
+                        for side in session_sides:
+                            sessions.pop(side, None)
+                        state.save()
+                except (OSError, SyncError):
+                    self.log("WARNING", "配置已保存，但清理缓存会话失败；下次同步将校验新凭据")
+        # Removing a rule only stops management. The state file retains its IDs and Keys.
+        for key in old_rules.keys() - new_rules.keys():
+            self.store.put(key, None)
+            self.store.put(key + "_schedule", None)
+        if identity_changed:
+            self.store.put("report", {})
+            self.store.put("groups", [])
+            for key in {*old_rules, *new_rules}:
+                self.store.put(key, {})
+                self.store.put(key + "_schedule", {})
+        if target_changed:
+            self.store.put("users", [])
+            rule = self.store.get("quota_rule")
+            rule.update(enabled=False, user_ids=[], next_run_at=None)
+            self.store.put("quota_rule", rule)
+            self.store.put("quota_rule_version", secrets.token_hex(8))
+            self.store.put("quota_retry", None)
+        for side in ("upstream", "target"):
+            if any(previous.get(key) != values[key] for key in values
+                   if key.startswith(side + "_") and key != "upstream_identity_base"):
+                self.store.put("connection_" + side, None)
+        if values["sync_enabled"] and (same_site_domain_changed or recovered_identity):
+            self.store.put("sync_schedule", {"next_run": time.time()})
+        elif previous["interval_minutes"] != values["interval_minutes"] or (
+                not previous["sync_enabled"] and values["sync_enabled"]):
+            self.store.put("sync_schedule", {"next_run": time.time() + values["interval_minutes"] * 60})
+        # Re-check immediately when a configured rule or its prerequisites change.
+        prerequisites = previous.get("sync_accounts") != values["sync_accounts"]
+        for key, rule in new_rules.items():
+            if same_site_domain_changed or prerequisites or old_rules.get(key) != rule:
+                self._schedule_stable_now(key, rule, time.time())
+        self.store.put("config_revision", secrets.token_hex(8))
+        if same_site_domain_changed:
+            self.log("INFO", f"已更换同一上游站点的地址：{old_base} → {new_base}，沿用站点身份 {old_identity}")
+        elif recovered_identity:
+            self.log("INFO", f"已恢复原上游站点身份：{values['upstream_identity_base']}")
+        else:
+            self.log("INFO", "连接与同步设置已保存")
+
     def save_config(self, patch):
         patch = dict(patch)
+        stop_running_jobs = patch.pop("stop_running_jobs", False)
+        if type(stop_running_jobs) is not bool:
+            raise SyncError("停止任务参数无效")
         site_mode = patch.pop("upstream_site_mode", None)
         if site_mode not in (None, "same_site", "new_site"):
             raise SyncError("上游站点切换方式无效")
         expected = patch.pop("expected_config", None)
         if expected is not None:
             if (not isinstance(expected, dict) or not expected
-                    or set(expected) - {"upstream_base", "upstream_email", "target_base"}
+                    or set(expected) - {"upstream_base", "upstream_email", "target_base", "revision"}
                     or any(not isinstance(value, str) for value in expected.values())):
                 raise SyncError("配置校验基线无效")
         explicit_identity = "upstream_identity_base" in patch
         raw_explicit_identity = (patch["upstream_identity_base"].strip()
                                  if explicit_identity and isinstance(patch.get("upstream_identity_base"), str) else "")
+        need_drain = False
         with self.settings_lock:
-            previous = self.store.get("config")
-            old_base = _normalized_saved_base(previous["upstream_base"], "UPSTREAM_BASE_URL")
-            old_target = _normalized_saved_base(previous.get("target_base"), "TARGET_BASE_URL")
-            if expected is not None:
-                current_expected = {
-                    "upstream_base": old_base,
-                    "upstream_email": previous.get("upstream_email", ""),
-                    "target_base": old_target,
-                }
-                for key, value in expected.items():
-                    actual = current_expected[key]
-                    compare = _normalized_saved_base(value, key.upper()) if key.endswith("_base") else value
-                    if compare != actual:
-                        raise SyncError("配置已被其他页面修改，请刷新后重试")
-            values = self.merge_config(patch)
-            old_alias = _normalized_saved_base(previous.get("upstream_identity_base", ""), "UPSTREAM_IDENTITY_BASE_URL")
-            old_identity = old_alias or old_base
-            new_base = values["upstream_base"]
-            email_changed = previous.get("upstream_email") != values["upstream_email"]
-            target_changed = old_target != values["target_base"]
-            base_changed = old_base != new_base
-            explicit_target_identity = (_normalized_saved_base(raw_explicit_identity, "UPSTREAM_IDENTITY_BASE_URL")
-                                        if raw_explicit_identity else "")
-            identity_explicitly_changed = explicit_identity and (
-                values["upstream_identity_base"] != old_alias
-                or (bool(explicit_target_identity) and explicit_target_identity == new_base and old_identity != new_base))
-            if site_mode == "new_site":
-                if identity_explicitly_changed and values["upstream_identity_base"]:
-                    raise SyncError("切换到全新上游站点时不能同时指定原站点地址")
-                values["upstream_identity_base"] = ""
-            elif site_mode == "same_site":
-                if email_changed or target_changed:
-                    raise SyncError("更改上游邮箱或本地站点时无法沿用原上游站点身份")
-                if identity_explicitly_changed and explicit_target_identity not in {"", old_identity}:
-                    raise SyncError("同时修改了原站点地址，请清空原站点地址或取消自动沿用后再保存")
-                values["upstream_identity_base"] = "" if old_identity == new_base else old_identity
-            elif not identity_explicitly_changed:
-                if email_changed or target_changed:
-                    values["upstream_identity_base"] = ""
-                elif base_changed:
-                    values["upstream_identity_base"] = (
-                        old_identity if old_identity != new_base and self._has_upstream_history(previous) else "")
-            config = self.config(values)
-            values["upstream_identity_base"] = config.upstream_identity_base
-
-            old_effective = (old_identity, previous.get("upstream_email"), old_target)
-            new_effective = (values["upstream_identity_base"] or new_base, values["upstream_email"], values["target_base"])
-            identity_changed = old_effective != new_effective
-            same_site_domain_changed = base_changed and not identity_changed
-            recovered_identity = (identity_changed and not target_changed and not email_changed
-                                  and bool(values["upstream_identity_base"]))
-            old_rules, new_rules = self._rules(previous), self._rules(values)
-            session_sides = [side for side in ("upstream", "target") if any(
-                previous.get(f"{side}_{token}") != values[f"{side}_{token}"]
-                for token in ("access_token", "refresh_token"))]
+            prepared = self._prepare_config_save(
+                patch, site_mode, expected, explicit_identity, raw_explicit_identity)
             with self.pending_lock:
-                if self.busy and any(self._busy_view(values, key) != self._busy_view(previous, key)
-                                     for key in values if key not in LIVE_SETTINGS):
-                    raise SyncError("任务执行中，请在完成后修改连接与同步参数")
-            invalidate_sessions = session_sides and config.state_file.exists()
-            with state_lock(config.state_file) if invalidate_sessions else nullcontext():
-                self.store.put("config", values)
-                if invalidate_sessions:
-                    try:
-                        state = State(config)
-                        sessions = state.data["sessions"]
-                        if any(side in sessions for side in session_sides):
-                            for side in session_sides:
-                                sessions.pop(side, None)
-                            state.save()
-                    except (OSError, SyncError):
-                        self.log("WARNING", "配置已保存，但清理缓存会话失败；下次同步将校验新凭据")
-            # Removing a rule only stops management. The state file retains its IDs and Keys.
-            for key in old_rules.keys() - new_rules.keys():
-                self.store.put(key, None)
-                self.store.put(key + "_schedule", None)
-            if identity_changed:
-                self.store.put("report", {})
-                self.store.put("groups", [])
-                for key in {*old_rules, *new_rules}:
-                    self.store.put(key, {})
-                    self.store.put(key + "_schedule", {})
-            if target_changed:
-                self.store.put("users", [])
-                rule = self.store.get("quota_rule")
-                rule.update(enabled=False, user_ids=[], next_run_at=None)
-                self.store.put("quota_rule", rule)
-                self.store.put("quota_retry", None)
-            for side in ("upstream", "target"):
-                if any(previous.get(key) != values[key] for key in values
-                       if key.startswith(side + "_") and key != "upstream_identity_base"):
-                    self.store.put("connection_" + side, None)
-            if values["sync_enabled"] and (same_site_domain_changed or recovered_identity):
-                self.store.put("sync_schedule", {"next_run": time.time()})
-            elif previous["interval_minutes"] != values["interval_minutes"] or (
-                    not previous["sync_enabled"] and values["sync_enabled"]):
-                self.store.put("sync_schedule", {"next_run": time.time() + values["interval_minutes"] * 60})
-            # Re-check immediately when a configured rule or its prerequisites change.
-            prerequisites = previous.get("sync_accounts") != values["sync_accounts"]
-            for key, rule in new_rules.items():
-                if same_site_domain_changed or prerequisites or old_rules.get(key) != rule:
-                    self._schedule_stable_now(key, rule, time.time())
-            if same_site_domain_changed:
-                self.log("INFO", f"已更换同一上游站点的地址：{old_base} → {new_base}，沿用站点身份 {old_identity}")
-            elif recovered_identity:
-                self.log("INFO", f"已恢复原上游站点身份：{values['upstream_identity_base']}")
-            else:
-                self.log("INFO", "连接与同步设置已保存")
-        return self.public_config()
+                if self.closing:
+                    raise SyncError("工作台服务正在关闭")
+                if self.draining:
+                    if not stop_running_jobs:
+                        raise SyncError("正在停止任务并保存配置，请稍后重试")
+                    need_drain = True
+                elif self.busy and prepared["requires_idle"]:
+                    if not stop_running_jobs:
+                        raise JobsBusyError("任务执行中，请在完成后修改连接与同步参数",
+                                            active_jobs=self._active_jobs_locked())
+                    need_drain = True
+            if not need_drain:
+                self._commit_config_save(prepared)
+                return self.public_config()
+
+        # Revalidate under save_drain_lock -> settings_lock -> pending_lock BEFORE cancelling any jobs (prevents stale saves
+        # from interrupting newer jobs), then release settings_lock while waiting so workers acquiring settings_lock never deadlock.
+        with self.save_drain_lock:
+            drain_timeout = 40
+            tokens = []
+            with self.settings_lock:
+                prepared = self._prepare_config_save(
+                    patch, site_mode, expected, explicit_identity, raw_explicit_identity)
+                raw_timeout = prepared["previous"].get("timeout", 30)
+                if type(raw_timeout) is int and 1 <= raw_timeout <= 120:
+                    drain_timeout = max(35, raw_timeout + 10)
+                with self.pending_lock:
+                    if self.closing:
+                        raise SyncError("工作台服务正在关闭")
+                    if not self.busy or not prepared["requires_idle"]:
+                        self._commit_config_save(prepared)
+                        return self.public_config()
+                    self.draining = True
+                    for job_id in list(self.busy):
+                        self.cancelled_jobs.add(job_id)
+                        token = self.job_cancels.get(job_id)
+                        if token is not None:
+                            tokens.append(token)
+            try:
+                for token in tokens:
+                    token.cancel("已停止任务以便保存配置")
+                with self.pending_lock:
+                    self.idle_condition.wait_for(lambda: not self.busy or self.closing, timeout=drain_timeout)
+                    if self.closing:
+                        raise SyncError("工作台服务正在关闭")
+                    if self.busy:
+                        raise SyncError("仍有任务正在收尾，暂未能停止；请稍后重试")
+                with self.settings_lock:
+                    prepared = self._prepare_config_save(
+                        patch, site_mode, expected, explicit_identity, raw_explicit_identity)
+                    self._commit_config_save(prepared)
+                    return self.public_config()
+            finally:
+                with self.pending_lock:
+                    if not self.closing:
+                        self.draining = False
+                    self.cancelled_jobs.intersection_update(self.busy)
 
     @staticmethod
     def _busy_view(values, key):
@@ -602,7 +780,14 @@ class Service:
             raise SyncError("未知任务类型")
         payload = copy.deepcopy(payload or {})
         with self.settings_lock, self.pending_lock:
+            if self.closing:
+                raise SyncError("工作台服务正在关闭")
+            if self.draining:
+                raise SyncError("正在停止任务并保存配置，请稍后重试")
             payload["_settings"] = self.store.get("config")
+            if kind == "quota_reset" and payload.get("period"):
+                payload.setdefault("rule_version", self._quota_rule_version())
+                payload.setdefault("target_base", _normalized_saved_base(payload["_settings"].get("target_base"), "TARGET_BASE_URL"))
             singleton = kind in {"sync", "preview", "refresh_users", "quota_reset", *SELECTORS}
             slot = self._slot(kind, payload)
             if singleton and slot in self.pending_kinds:
@@ -613,19 +798,69 @@ class Service:
             if singleton:
                 self.pending_kinds.add(slot)
             self.busy.add(job_id)
+            self.job_cancels[job_id] = CancellationToken()
+            self.active_meta[job_id] = {
+                "id": job_id, "kind": kind,
+                "platform": payload.get("platform") if kind in SELECTORS else None,
+                "created": time.time(),
+            }
             self.pool.submit(self._run_job, job_id, kind, payload)
         return job_id
+
+    def submit_quota_reset(self, rule_patch, request_key=None, expected_target_base=None):
+        if expected_target_base is not None and not isinstance(expected_target_base, str):
+            raise SyncError("目标站点校验参数无效")
+        with self.settings_lock:
+            if expected_target_base is not None:
+                current_target = _normalized_saved_base(self.store.get("config").get("target_base"), "TARGET_BASE_URL")
+                if _normalized_saved_base(expected_target_base, "TARGET_BASE_URL") != current_target:
+                    raise SyncError("本地站点已变更，请刷新成员列表后重新确认重置")
+            rule = self._quota_rule(rule_patch, persist=False)
+            if rule["scope"] == "selected" and not rule["user_ids"]:
+                raise SyncError("请至少选择一位成员")
+            return self.submit("quota_reset", {"rule": rule}, "manual-reset:" + request_key if request_key else None)
 
     @staticmethod
     def _slot(kind, payload):
         """One queued check per preferred group; jobs queued before rules existed checked the OpenAI groups."""
         return f"{kind}:{payload.get('platform', 'openai')}" if kind in SELECTORS else kind
 
+    def _finalize_job_locked(self, job_id, kind, payload, status, result=None, error=None):
+        self.pending_kinds.discard(self._slot(kind, payload))
+        self.busy.discard(job_id)
+        self.job_cancels.pop(job_id, None)
+        self.cancelled_jobs.discard(job_id)
+        self.active_meta.pop(job_id, None)
+        try:
+            self.store.set_job(job_id, status, result=result, error=error)
+        except Exception as exc:
+            logging.getLogger("flow").error("Job %s status persistence failed: %s", job_id, type(exc).__name__)
+        finally:
+            if not self.busy:
+                self.idle_condition.notify_all()
+
     def _run_job(self, job_id, kind, payload):
+        with self.pending_lock:
+            token = self.job_cancels.get(job_id)
+            early_cancelled = job_id in self.cancelled_jobs or (token is not None and token.is_cancelled())
+        if early_cancelled:
+            reason = "已停止任务以便保存配置"
+            try:
+                reason = self.redact(token.reason if token else reason)
+                self.log("INFO", "排队中的任务已取消（因保存配置停止）", job_id)
+                if kind == "quota_reset" and payload.get("period"):
+                    self._monthly_retry(payload, True)
+            except Exception as exc:
+                logging.getLogger("flow").error("Cancelled job %s pre-start cleanup failed: %s", job_id, type(exc).__name__)
+            finally:
+                with self.pending_lock:
+                    self._finalize_job_locked(job_id, kind, payload, "interrupted", error=reason)
+            return
         self.context.job_id = job_id
         self.context.settings = payload.get("_settings", self.store.get("config"))
         self.context.secrets = [row.get("password") for row in payload.get("users", [])]
         self.context.secrets += [value for key, value in payload.get("settings", {}).items() if key in SECRETS]
+        self.track(job_id, step=None)
         self.store.set_job(job_id, "running")
         self.log("INFO", f"开始检测{rule_label({'strategy': kind, 'platform': payload.get('platform', 'openai')})} 分组"
                  if kind in SELECTORS else
@@ -633,7 +868,9 @@ class Service:
                   "refresh_users": "正在读取成员列表", "batch_users": "开始批量创建成员",
                   "quota_reset": "开始重置成员余额"}[kind])
         status, result, job_error = "failed", None, None
+        set_cancel_token(token)
         try:
+            check_cancelled()
             if kind == "connect":
                 result = self._test_connection(payload)
             elif kind in {"sync", "preview"}:
@@ -651,6 +888,11 @@ class Service:
             if kind == "quota_reset" and payload.get("period"):
                 self._monthly_retry(payload, bool(result.get("retryable")))
             self.log("INFO", "任务完成" if status == "success" else "任务部分完成，请查看明细")
+        except JobCancelled as error:
+            status, job_error = "interrupted", self.redact(error)
+            self.log("INFO", f"任务已停止：{job_error}")
+            if kind == "quota_reset" and payload.get("period"):
+                self._monthly_retry(payload, True)
         except SyncError as error:
             status, job_error = "failed", self.redact(error)
             if kind == "connect" and not payload.get("settings"):
@@ -665,14 +907,13 @@ class Service:
             self.log("ERROR", diagnostic)
             logging.getLogger("flow").error("Job %s failed: %s", job_id, type(error).__name__)
         finally:
-            with self.pending_lock:
-                self.pending_kinds.discard(self._slot(kind, payload))
-                self.busy.discard(job_id)
-                self.store.set_job(job_id, status, result=result, error=job_error)
+            set_cancel_token(None)
             self.live.pop(job_id, None)
             self.context.job_id = None
             self.context.settings = None
             self.context.secrets = []
+            with self.pending_lock:
+                self._finalize_job_locked(job_id, kind, payload, status, result=result, error=job_error)
 
     def _test_connection(self, payload):
         side = payload.get("side")
@@ -723,6 +964,7 @@ class Service:
             stable = {}
             stable_errors = []
             for key, rule in rules.items():
+                check_cancelled()
                 if preview or not rule["enabled"] or not config.sync_accounts:
                     continue
                 label = rule_label(rule)
@@ -742,6 +984,7 @@ class Service:
                     message = f"优选分组「{label}」：{error}"
                     LOG.error("%s", message)
                     stable_errors.append({"error": message})
+            check_cancelled()
             report = engine.cycle(snapshot=snapshot)
             if stable_errors:
                 report["errors"].extend(stable_errors)
@@ -917,6 +1160,7 @@ class Service:
             self.progress("读取已有成员")
             existing = {user["email"].lower() for user in client.list_all("/admin/users")}
             for index, row in enumerate(payload["users"], 1):
+                check_cancelled()
                 email = row["email"]
                 self.progress(f"创建成员 {email}", index, len(payload["users"]))
                 if email in existing:
@@ -939,6 +1183,7 @@ class Service:
                         failed.extend({"email": pending["email"], "error": "前序请求被拒绝，尚未创建"}
                                       for pending in payload["users"][payload["users"].index(row) + 1:])
                         break
+        check_cancelled()
         self._refresh_users()
         return {"created": created, "skipped": skipped, "failures": failed, "failed": len(failed),
                 "total": len(payload["users"]), "export_available": bool(credentials)}
@@ -977,6 +1222,7 @@ class Service:
             rule["next_run_at"] = None
         if persist:
             self.store.put("quota_rule", rule)
+            self.store.put("quota_rule_version", secrets.token_hex(8))
             self.store.put("quota_retry", None)
             self.log("INFO", "每月余额重置规则已启用" if rule["enabled"] else "每月余额重置规则已停用")
         return rule
@@ -993,12 +1239,13 @@ class Service:
             users = client.list_all("/admin/users")
             selected = quota_targets(rule, users)
             for index, user in enumerate(selected, 1):
+                check_cancelled()
                 user_id = user["id"]
                 label = user.get("email") or f"#{user_id}"
-                if not self.store.claim_receipt(period, user_id, job_id):
+                if self.store.receipt_active(period, user_id):
                     skipped.append(user_id)
                     continue
-                # The summary is taken first; a failed usage read never holds back the reset.
+                # The summary is taken first (and stays interruptible); a failed usage read never holds back the reset.
                 since, until = usage_window(rule["timezone"], payload.get("period"), self.store.last_reset(user_id), utcnow())
                 usage, models, usage_error = None, [], "本地站点不支持按成员查询用量"
                 if usage_supported:
@@ -1013,6 +1260,11 @@ class Service:
                         else:
                             usage_error = str(error)
                             self.log("WARNING", f"成员 {label} 用量读取失败，继续重置：{error}")
+                # Wait out client pacing interruptibly before claiming the receipt so no write starts after stop.
+                client.wait_pacing()
+                if not self.store.claim_receipt(period, user_id, job_id):
+                    skipped.append(user_id)
+                    continue
                 balance = user.get("balance") if isinstance(user.get("balance"), (int, float)) and not isinstance(user.get("balance"), bool) else None
                 self.store.save_reset_summary(job_id, user_id, {
                     "period": period, "state": "running", "amount": rule["amount"], "since": since.isoformat(),
@@ -1021,14 +1273,6 @@ class Service:
                     "tokens": usage["total_tokens"] if usage else None,
                 }, {"email": user.get("email") or "", "username": user.get("username") or "", "role": user.get("role") or "",
                     "timezone": rule["timezone"], "usage": usage, "models": models, "usage_error": usage_error})
-                totals["users"] += 1
-                totals["balance"] += balance or 0
-                if usage:
-                    totals["cost"] += usage["actual_cost"]
-                    totals["requests"] += usage["requests"]
-                    totals["tokens"] += usage["total_tokens"]
-                else:
-                    totals["missing"] += 1
                 self.progress(f"重置成员余额 {label}", index, len(selected))
                 try:
                     client.idempotency_key = f"flow-reset-{period}-{user_id}"
@@ -1041,8 +1285,20 @@ class Service:
                     self.store.receipt(period, user_id, "success", job_id)
                     self.store.finish_reset_summary(job_id, user_id, "success")
                     succeeded.append(user_id)
+                    totals["users"] += 1
+                    totals["balance"] += balance or 0
+                    if usage:
+                        totals["cost"] += usage["actual_cost"]
+                        totals["requests"] += usage["requests"]
+                        totals["tokens"] += usage["total_tokens"]
+                    else:
+                        totals["missing"] += 1
                     spent = f"，本期消费 ${usage['actual_cost']:.2f}" if usage else ""
                     self.log("INFO", f"成员 {user['email']} 余额已重置为 ${rule['amount']:g}（重置前 ${balance or 0:g}{spent}）")
+                except JobCancelled:
+                    # Raised only before the mutation is dispatched (or after an explicit 401/429 rejection).
+                    self.store.release_unstarted_receipt(period, user_id, job_id)
+                    raise
                 except SyncError as error:
                     # Definite HTTP rejection may be retried; uncertain delivery must be reviewed.
                     definite = isinstance(error, APIError) and error.status < 500
@@ -1050,8 +1306,17 @@ class Service:
                     state = "failed" if definite else "uncertain"
                     self.store.receipt(period, user_id, state, job_id, str(error))
                     self.store.finish_reset_summary(job_id, user_id, state, str(error))
+                    totals["users"] += 1
+                    totals["balance"] += balance or 0
+                    if usage:
+                        totals["cost"] += usage["actual_cost"]
+                        totals["requests"] += usage["requests"]
+                        totals["tokens"] += usage["total_tokens"]
+                    else:
+                        totals["missing"] += 1
                     failures.append({"user_id": user_id, "error": str(error)})
                     self.log("ERROR", f"成员 {user_id} 额度重置失败：{error}")
+        check_cancelled()
         self._refresh_users()
         return {"period": period, "amount": rule["amount"], "succeeded": succeeded,
                 "skipped": skipped, "failures": failures, "failed": len(failures), "total": len(selected),
@@ -1059,9 +1324,25 @@ class Service:
 
     def _monthly_retry(self, payload, needed):
         with self.settings_lock:
-            self.store.put("quota_retry", {"period": payload["period"], "rule": payload["rule"],
-                                           "target_base": self.config().target_base,
-                                           "retry_at": time.time() + 300} if needed else None)
+            if not needed:
+                self.store.put("quota_retry", None)
+                return
+            current_rule = quota_rule_normalized(self.store.get("quota_rule"))
+            current_target = _normalized_saved_base(self.store.get("config").get("target_base"), "TARGET_BASE_URL")
+            payload_target = _normalized_saved_base(
+                payload.get("target_base") or (payload.get("_settings") or {}).get("target_base") or current_target,
+                "TARGET_BASE_URL")
+            current_version = self._quota_rule_version()
+            if (not current_rule.get("enabled")
+                    or current_target != payload_target
+                    or _quota_rule_signature(current_rule) != _quota_rule_signature(payload["rule"])
+                    or (payload.get("rule_version") is not None and payload.get("rule_version") != current_version)):
+                return
+            self.store.put("quota_retry", {
+                "period": payload["period"], "rule": payload["rule"],
+                "rule_version": current_version, "target_base": current_target,
+                "retry_at": time.time() + 300,
+            })
 
     def _scheduler(self):
         while not self.stop.wait(5):
@@ -1075,15 +1356,22 @@ class Service:
             self._tick(now)
 
     def _tick(self, now=None):
+        with self.pending_lock:
+            if self.draining or self.closing:
+                return
         now = now or utcnow()
-        rule = self.store.get("quota_rule")
+        rule = quota_rule_normalized(self.store.get("quota_rule"))
         retry = self.store.get("quota_retry")
         if retry and retry["retry_at"] <= now.timestamp():
             period = now.astimezone(ZoneInfo(retry["rule"]["timezone"])).strftime("%Y-%m")
             self.store.put("quota_retry", None)
-            if rule["enabled"] and period == retry["period"] and self.config().target_base == retry["target_base"]:
+            current_version = self._quota_rule_version()
+            if (rule["enabled"] and period == retry["period"]
+                    and self.config().target_base == retry["target_base"]
+                    and _quota_rule_signature(rule) == _quota_rule_signature(retry["rule"])
+                    and (retry.get("rule_version") is None or retry.get("rule_version") == current_version)):
                 try:
-                    self.submit("quota_reset", {"rule": retry["rule"], "period": period})
+                    self.submit("quota_reset", {"rule": retry["rule"], "period": period, "rule_version": current_version})
                 except SyncError:
                     retry["retry_at"] = now.timestamp() + 300
                     self.store.put("quota_retry", retry)
@@ -1126,11 +1414,14 @@ class Service:
                 pass
 
     def overview(self):
-        config = self.public_config()
+        with self.settings_lock:
+            config = self.public_config()
+            config_revision = self._config_revision()
+            rules = self._rules(self.store.get("config"))
+            identity = self.upstream_identity_info()
         report = self.store.get("report", {})
         groups = self.store.get("groups", [])
         states = {status: sum(group["status"] == status for group in groups) for status in ("active", "inactive", "pending")}
-        rules = self._rules(self.store.get("config"))
         stable = {key: self.store.get(key) or {} for key in rules}
         key_ids = {group["key_id"] for group in groups if group.get("key_id")}
         stable_models = 0
@@ -1139,7 +1430,7 @@ class Service:
                 states[status["status"]] += 1
             key_ids.update(status.get("retained_key_ids", []))
             stable_models += len(status.get("models", [])) if status.get("status") == "active" else 0
-        return {"config": config, "upstream_identity": self.upstream_identity_info(),
+        return {"config": config, "config_revision": config_revision, "upstream_identity": identity,
                 "stats": {**states, "visible": report.get("visible_groups", 0),
                                              "models": sum(len(group.get("models", [])) for group in groups if group["status"] == "active") +
                                                        stable_models,

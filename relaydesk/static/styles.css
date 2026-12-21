@@ -580,6 +580,13 @@ tbody tr:hover { background: var(--surface-2); }
 .reset-person .balance-number { flex-shrink: 0; color: var(--ink-2); font-weight: 500; }
 .reset-person:has(.balance-number) { display: flex; justify-content: space-between; gap: 12px; }
 .reset-note { margin-top: 12px; }
+.stop-jobs-list { display: flex; flex-direction: column; gap: 8px; max-height: 220px; overflow: auto; margin-bottom: 14px; }
+.stop-job-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); }
+.stop-job-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.stop-job-copy strong { font-size: 13px; font-weight: 550; overflow-wrap: anywhere; }
+.stop-job-copy small { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.stop-job-row .pill { flex-shrink: 0; }
+.stop-jobs-note { margin: 0; }
 
 /* ---------- Reset usage summary ---------- */
 .summary-modal { width: min(1040px, calc(100vw - 32px)); }
